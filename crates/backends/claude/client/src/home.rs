@@ -176,14 +176,23 @@ impl HomeHost {
         }))
     }
 
-    fn accounts(path: &Path) -> io::Result<Vec<String>> {
-        Ok(Self::read(path)?
+    fn accounts(path: &Path) -> io::Result<(u64, Vec<String>)> {
+        let revision = Revisioned::new(path).read()?;
+        let keys = Self::parse(revision.bytes.as_deref())?
             .into_iter()
             .filter(|(key, entry)| {
                 entry.payload.is_some() && (key == KEY || key.starts_with(ACCOUNT_PREFIX))
             })
             .map(|(key, _)| key)
-            .collect())
+            .collect();
+        Ok((revision.number, keys))
+    }
+
+    fn accounts_after(path: &Path, known: Option<u64>) -> io::Result<Option<(u64, Vec<String>)>> {
+        if known == Some(Revisioned::new(path).current()?) {
+            return Ok(None);
+        }
+        Self::accounts(path).map(Some)
     }
 }
 
@@ -213,7 +222,7 @@ impl ClaudeSubscription {
 
     pub async fn home_account_names() -> Result<Vec<String>, ClaudeSubscriptionError> {
         let path = HomeHost::home()?.path.clone();
-        let keys = nanocode_platform::spawn_blocking(move || HomeHost::accounts(&path))
+        let (_, keys) = nanocode_platform::spawn_blocking(move || HomeHost::accounts(&path))
             .await
             .map_err(|_| ClaudeSubscriptionError::Host)?
             .map_err(|_| ClaudeSubscriptionError::Host)?;
@@ -342,6 +351,7 @@ impl ClaudeAuthProvider for HomeAccount {
 
 #[derive(Default)]
 struct HomeAccounts {
+    revision: Option<u64>,
     keys: Vec<String>,
     subscriptions: Vec<ClaudeSubscription>,
     pool: Option<Arc<ClaudeAuthPool>>,
@@ -366,15 +376,23 @@ impl HomeFirst {
         let Some(host) = &self.home else {
             return self.accounts.get();
         };
-        let path = host.path.clone();
-        let Ok(Ok(keys)) =
-            nanocode_platform::spawn_blocking(move || HomeHost::accounts(&path)).await
+        let current = self.accounts.get();
+        let (path, known) = (host.path.clone(), current.revision);
+        let Ok(Ok(scanned)) =
+            nanocode_platform::spawn_blocking(move || HomeHost::accounts_after(&path, known)).await
         else {
             return Arc::default();
         };
-        let current = self.accounts.get();
-        if current.keys == keys {
+        let Some((revision, keys)) = scanned else {
             return current;
+        };
+        if current.keys == keys {
+            return self.accounts.set(HomeAccounts {
+                revision: Some(revision),
+                keys,
+                subscriptions: current.subscriptions.clone(),
+                pool: current.pool.clone(),
+            });
         }
         let subscriptions = keys
             .iter()
@@ -399,6 +417,7 @@ impl HomeFirst {
         .ok()
         .map(Arc::new);
         self.accounts.set(HomeAccounts {
+            revision: Some(revision),
             keys,
             subscriptions,
             pool,
