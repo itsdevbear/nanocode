@@ -616,6 +616,10 @@ default_table='
 4 interp_drop pass --scenario interp_drop
 1 interp_drop_twice pass --scenario interp_drop --twice
 1 canary_interp_drop_hides_function_builtins canary:8 --scenario interp_drop --mutation hides_function_builtins
+2 credential_pool pass --scenario credential_pool
+1 credential_pool_twice pass --scenario credential_pool --twice
+1 canary_credential_pool_cool_keeps_cursor canary:8 --scenario credential_pool --mutation cool_keeps_cursor
+1 canary_credential_pool_cooling_first canary:8 --scenario credential_pool --mutation cooling_first
 8 holds pass --scenario holds
 2 holds_twice pass --scenario holds --twice
 1 canary_holds_forgets_answer canary:8 --scenario holds --mutation forgets_answer

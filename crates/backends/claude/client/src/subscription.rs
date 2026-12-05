@@ -930,6 +930,14 @@ impl ClaudeAuthProvider for ClaudeSettling {
     ) -> ClaudeAuthFuture<'a, std::result::Result<bool, ClaudeAuthUnavailable>> {
         self.subscription.recover_unauthorized(rejected)
     }
+
+    fn recover_throttled<'a>(
+        &'a self,
+        rejected: &'a HeaderMap,
+        response: &'a HeaderMap,
+    ) -> ClaudeAuthFuture<'a, std::result::Result<bool, ClaudeAuthUnavailable>> {
+        self.subscription.recover_throttled(rejected, response)
+    }
 }
 
 impl ClaudeAuthProvider for ClaudeSubscription {

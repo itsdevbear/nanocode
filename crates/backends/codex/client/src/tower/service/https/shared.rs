@@ -252,9 +252,9 @@ async fn send_with_auth_recovery(
     credentials: &mut Credentials,
     turn_state: Option<&str>,
 ) -> Result<(ResponsesHttpStream, HttpMetadata), ResponsesError> {
-    let auth = service.auth_snapshot().await?;
+    let mut auth = service.auth_snapshot().await?;
     credentials.insert(auth.shared_bearer());
-    match service
+    let mut result = service
         .platform
         .http()
         .send(
@@ -265,8 +265,34 @@ async fn send_with_auth_recovery(
             turn_state,
             request,
         )
-        .await
+        .await;
+    while let Err(error) = &result
+        && let Some(retry_after) = error.throttled_for()
+        && service
+            .config
+            .auth
+            .recover_throttled(&auth, retry_after)
+            .await
+            .map_err(|error| ResponsesError::Authorization {
+                detail: error.to_string(),
+            })?
     {
+        auth = service.auth_snapshot().await?;
+        credentials.insert(auth.shared_bearer());
+        result = service
+            .platform
+            .http()
+            .send(
+                &service.config.api_base_url,
+                &auth,
+                session_id,
+                thread_id,
+                turn_state,
+                request,
+            )
+            .await;
+    }
+    match result {
         Err(ResponsesError::HttpRejected { status: 401, .. })
             if auth.mode() == OpenAiAuthMode::ChatGpt =>
         {
