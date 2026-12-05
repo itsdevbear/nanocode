@@ -24,7 +24,7 @@
 | `nanocode-live-fold` | Live views as a pure fold: the sync wire frames, views folded from the log into coalesced diffs, diff rings with resume, sealed projections encoded once per access level |
 | `nanocode-partitions` | Partitioned ownership without a leader: stable partition hashing, rendezvous assignment over live nodes, fenced per-partition lease rows and the claim/release plan |
 | `nanocode-hedge` | Hedged first-byte request policy and the primary-versus-hedge race |
-| `nanocode-credential-pool` | Credential rotation state shared by backends: the sticky active credential, per-credential cooldowns and which credential issued a rejected request |
+| `nanocode-credential-pool` | The credential pool both backends share: a `Credential` trait and a `Pool` that keeps the active credential and rotates on throttles and rejected logins |
 | `nanocode-agent-core` | Agent lifecycle, handles and session contracts |
 | `nanocode-durability-core` | `StateStore`, content-addressed payloads, the deterministic state machine, `SqlStore`, `RowStore`, `StagedStore`, `BlobStore` |
 | `nanocode-gatelog` | Minimum write set durability (unreleased, opt-in for new sessions): gate records, content-addressed chunks, the live context index, the gate writer rules and the `GateStore` contract |

@@ -1,12 +1,18 @@
 use std::{sync::Arc, time::Duration};
 
 use nanocode_credential_pool::{Credential, CredentialFuture, Pool};
-use nanocode_http::types::header::{AUTHORIZATION, HeaderMap};
+use nanocode_http::types::header::{AUTHORIZATION, HeaderMap, HeaderValue};
 use nanocode_platform::UNIX_EPOCH;
 
 use crate::{ClaudeAuthFuture, ClaudeAuthProvider, ClaudeAuthUnavailable};
 
 const UNIFIED_RESET: &str = "anthropic-ratelimit-unified-reset";
+
+pub(crate) fn credential(headers: &HeaderMap) -> Option<&HeaderValue> {
+    headers
+        .get(AUTHORIZATION)
+        .or_else(|| headers.get("x-api-key"))
+}
 
 struct Member(Arc<dyn ClaudeAuthProvider>);
 
@@ -20,10 +26,8 @@ impl Credential for Member {
     }
 
     fn fingerprint(issued: &HeaderMap) -> Result<&[u8], ClaudeAuthUnavailable> {
-        issued
-            .get(AUTHORIZATION)
-            .or_else(|| issued.get("x-api-key"))
-            .map(nanocode_http::types::header::HeaderValue::as_bytes)
+        credential(issued)
+            .map(HeaderValue::as_bytes)
             .filter(|value| !value.is_empty())
             .ok_or_else(|| ClaudeAuthUnavailable::new("issued no authorization header"))
     }

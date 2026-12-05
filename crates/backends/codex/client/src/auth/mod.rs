@@ -350,19 +350,8 @@ pub fn chatgpt_auth_file() -> Result<std::path::PathBuf, nanocode_home::HomeErro
 const CHATGPT_ACCOUNTS: &str = "chatgpt-accounts";
 
 #[cfg(not(target_family = "wasm"))]
-const UNHINTED_COOLDOWN: std::time::Duration = std::time::Duration::from_secs(60);
-
-#[cfg(not(target_family = "wasm"))]
-fn chatgpt_account_name(name: &str) -> bool {
-    !name.is_empty()
-        && name
-            .bytes()
-            .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-' || byte == b'_')
-}
-
-#[cfg(not(target_family = "wasm"))]
 pub fn chatgpt_account_file(name: &str) -> std::io::Result<std::path::PathBuf> {
-    if !chatgpt_account_name(name) {
+    if !nanocode_credential_pool::is_account_name(name) {
         return Err(std::io::Error::new(
             std::io::ErrorKind::InvalidInput,
             "a ChatGPT account name uses only letters, digits, '-' and '_'",
@@ -393,7 +382,7 @@ fn chatgpt_accounts() -> std::io::Result<Vec<(String, std::path::PathBuf)>> {
             .extension()
             .is_some_and(|extension| extension == "json")
             && let Some(name) = path.file_stem().and_then(|stem| stem.to_str())
-            && chatgpt_account_name(name)
+            && nanocode_credential_pool::is_account_name(name)
         {
             accounts.push((name.to_owned(), path));
         }
@@ -406,37 +395,34 @@ fn chatgpt_accounts() -> std::io::Result<Vec<(String, std::path::PathBuf)>> {
 fn load_chatgpt_home() -> Result<OpenAiAuth, OpenAiAuthError> {
     let path = chatgpt_auth_file()
         .map_err(|error| OpenAiAuthError::Unavailable(Arc::from(error.to_string())))?;
-    let exists = path.exists();
-    let default = load_chatgpt_auth(path);
     let accounts = chatgpt_accounts()
         .map_err(|error| OpenAiAuthError::Unavailable(Arc::from(error.to_string())))?;
     let mut members = Vec::new();
-    match default {
+    match load_chatgpt_auth(&path) {
         Ok(auth) => members.push(auth),
         Err(error) if accounts.is_empty() => {
             return Err(OpenAiAuthError::LoginRequired(Arc::from(format!(
                 "{error}; sign in with /login codex"
             ))));
         }
-        Err(error) if exists => {
+        Err(error) if path.exists() => {
             nanocode_trace::warn!(target: "nanocode_codex", error = %error, "skipping the default ChatGPT login");
         }
         Err(_) => {}
     }
-    for (name, path) in accounts {
-        match load_chatgpt_auth(path) {
-            Ok(auth) => members.push(auth),
-            Err(error) => {
+    members.extend(accounts.into_iter().filter_map(|(name, path)| {
+        load_chatgpt_auth(path)
+            .inspect_err(|error| {
                 nanocode_trace::warn!(target: "nanocode_codex", account = %name, error = %error, "skipping a ChatGPT account login");
-            }
-        }
-    }
+            })
+            .ok()
+    }));
     if members.is_empty() {
         return Err(OpenAiAuthError::LoginRequired(Arc::from(
             "no ChatGPT login could be loaded; sign in with /login codex",
         )));
     }
-    OpenAiAuth::pool(members, UNHINTED_COOLDOWN)
+    OpenAiAuth::pool(members, nanocode_credential_pool::UNHINTED_COOLDOWN)
 }
 
 #[cfg(not(target_family = "wasm"))]

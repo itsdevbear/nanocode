@@ -7,10 +7,11 @@ edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
-description = "Credential rotation state shared by backends: a sticky active slot, per-slot cooldowns and which slot issued a credential"
+description = "The credential pool both backends share: a Credential trait and a Pool that rotates across members on throttles and rejected logins"
 [dependencies]
 nanocode-digest.workspace = true
 nanocode-platform.workspace = true
+nanocode-trace.workspace = true
 [lints]
 workspace = true
 

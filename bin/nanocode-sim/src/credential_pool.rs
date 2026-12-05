@@ -116,11 +116,35 @@ struct Model {
     issued: Vec<Option<Vec<u8>>>,
 }
 
+impl Model {
+    fn new(len: usize) -> Self {
+        Self {
+            cooling: vec![false; len],
+            issued: vec![None; len],
+        }
+    }
+
+    fn ready_besides(&self, member: usize) -> bool {
+        (0..self.cooling.len()).any(|other| other != member && !self.cooling[other])
+    }
+}
+
 struct Fake {
     member: usize,
     calls: AtomicU64,
     failing: AtomicBool,
     recoverable: AtomicBool,
+}
+
+impl Fake {
+    const fn new(member: usize) -> Self {
+        Self {
+            member,
+            calls: AtomicU64::new(0),
+            failing: AtomicBool::new(false),
+            recoverable: AtomicBool::new(false),
+        }
+    }
 }
 
 impl Credential for Fake {
@@ -180,8 +204,10 @@ fn settle<F: Future>(future: F) -> Result<F::Output, String> {
     }
 }
 
-fn ready_besides(model: &Model, member: usize) -> bool {
-    (0..model.cooling.len()).any(|other| other != member && !model.cooling[other])
+fn fold(digest: u64, order: Vec<usize>) -> u64 {
+    order
+        .into_iter()
+        .fold(digest, |digest, slot| fnv(digest, &slot.to_le_bytes()))
 }
 
 fn check(rotation: &Rotation, model: &Model) -> Result<Vec<usize>, String> {
@@ -240,63 +266,65 @@ fn run(seed: u64, stats: &mut CredentialPoolStats, shape: &mut String) -> Result
     stats.slots += slots as u64;
     *shape = format!("slots={slots} ops={ops}");
     let rotation = Rotation::new(slots, HELD).map_err(|error| error.to_string())?;
-    let mut model = Model {
-        cooling: vec![false; slots],
-        issued: vec![None; slots],
-    };
+    let mut model = Model::new(slots);
     let mut digest = fnv(FNV_OFFSET, shape.as_bytes());
     check(&rotation, &model)?;
     for op in 0..ops {
-        match rng.below(3) {
-            0 => {
-                let slot = rotation.order()[0];
-                let credential = format!("credential-{seed}-{op}").into_bytes();
-                rotation.issued(slot, &credential);
-                model.issued[slot] = Some(credential);
-                stats.issued += 1;
-                if rotation.current() != slot {
-                    return Err(format!(
-                        "op {op}: slot {slot} issued but the active slot is {}",
-                        rotation.current()
-                    ));
-                }
-            }
-            kind => {
-                let slot = rng.pick(slots);
-                let held = kind == 1;
-                let rotated = rotation.cool(slot, Some(if held { HELD } else { Duration::ZERO }));
-                if held {
-                    model.cooling[slot] = true;
-                    stats.held += 1;
-                } else {
-                    stats.released += 1;
-                }
-                let expected = (0..slots).any(|other| other != slot && !model.cooling[other]);
-                if rotated != expected {
-                    return Err(format!(
-                        "op {op}: cooling slot {slot} reported rotated={rotated}, expected {expected}"
-                    ));
-                }
-                if rotated {
-                    stats.rotated += 1;
-                    let current = rotation.current();
-                    if held && (current == slot || model.cooling[current]) {
-                        return Err(format!(
-                            "op {op}: slot {slot} cooled with another ready, yet the active slot is {current}"
-                        ));
-                    }
-                } else {
-                    stats.exhausted += 1;
-                }
-            }
-        }
-        let order = check(&rotation, &model).map_err(|message| format!("op {op}: {message}"))?;
-        for slot in order {
-            digest = fnv(digest, &slot.to_le_bytes());
-        }
+        let order = rotation_op(&mut rng, &rotation, &mut model, stats, (seed, op))
+            .and_then(|()| check(&rotation, &model))
+            .map_err(|message| format!("op {op}: {message}"))?;
+        digest = fold(digest, order);
     }
-    run_pool(&mut rng, ops, stats, shape, &mut digest)?;
-    Ok(digest)
+    run_pool(&mut rng, ops, stats, shape, digest)
+}
+
+fn rotation_op(
+    rng: &mut Rng,
+    rotation: &Rotation,
+    model: &mut Model,
+    stats: &mut CredentialPoolStats,
+    (seed, op): (u64, u64),
+) -> Result<(), String> {
+    let held = match rng.below(3) {
+        0 => {
+            let slot = *rotation.order().first().ok_or("the order is empty")?;
+            let credential = format!("credential-{seed}-{op}").into_bytes();
+            rotation.issued(slot, &credential);
+            model.issued[slot] = Some(credential);
+            stats.issued += 1;
+            let current = rotation.current();
+            return (current == slot)
+                .then_some(())
+                .ok_or_else(|| format!("slot {slot} issued but the active slot is {current}"));
+        }
+        kind => kind == 1,
+    };
+    let slot = rng.pick(model.cooling.len());
+    let rotated = rotation.cool(slot, Some(if held { HELD } else { Duration::ZERO }));
+    if held {
+        model.cooling[slot] = true;
+        stats.held += 1;
+    } else {
+        stats.released += 1;
+    }
+    let expected = model.ready_besides(slot);
+    if rotated != expected {
+        return Err(format!(
+            "cooling slot {slot} reported rotated={rotated}, expected {expected}"
+        ));
+    }
+    if !rotated {
+        stats.exhausted += 1;
+        return Ok(());
+    }
+    stats.rotated += 1;
+    let current = rotation.current();
+    if held && (current == slot || model.cooling[current]) {
+        return Err(format!(
+            "slot {slot} cooled with another ready, yet the active slot is {current}"
+        ));
+    }
+    Ok(())
 }
 
 fn run_pool(
@@ -304,149 +332,159 @@ fn run_pool(
     ops: u64,
     stats: &mut CredentialPoolStats,
     shape: &mut String,
-    digest: &mut u64,
-) -> Result<(), String> {
+    mut digest: u64,
+) -> Result<u64, String> {
     let members = rng.range(MEMBERS.0, MEMBERS.1) as usize;
     shape.push_str(&format!(" members={members}"));
-    let pool = Pool::new(
-        (0..members)
-            .map(|member| Fake {
-                member,
-                calls: AtomicU64::new(0),
-                failing: AtomicBool::new(false),
-                recoverable: AtomicBool::new(false),
-            })
-            .collect(),
-        HELD,
-    )
-    .map_err(|error| error.to_string())?;
-    let fakes = pool.members();
-    let mut model = Model {
-        cooling: vec![false; members],
-        issued: vec![None; members],
-    };
+    let pool = Pool::new((0..members).map(Fake::new).collect(), HELD)
+        .map_err(|error| error.to_string())?;
+    let mut model = Model::new(members);
     check(pool.rotation(), &model)?;
     for op in 0..ops {
-        match rng.below(5) {
+        let fakes = pool.members();
+        let step = match rng.below(5) {
             0 => {
-                let fake = &fakes[rng.pick(members)];
-                fake.failing.fetch_xor(true, Ordering::Relaxed);
+                fakes[rng.pick(members)]
+                    .failing
+                    .fetch_xor(true, Ordering::Relaxed);
+                Ok(())
             }
             1 => {
-                let fake = &fakes[rng.pick(members)];
-                fake.recoverable.fetch_xor(true, Ordering::Relaxed);
+                fakes[rng.pick(members)]
+                    .recoverable
+                    .fetch_xor(true, Ordering::Relaxed);
+                Ok(())
             }
-            2 => {
-                let order = pool.rotation().order();
-                let before = fakes
-                    .iter()
-                    .map(|fake| fake.calls.load(Ordering::Relaxed))
-                    .collect::<Vec<_>>();
-                let failing = fakes
-                    .iter()
-                    .map(|fake| fake.failing.load(Ordering::Relaxed))
-                    .collect::<Vec<_>>();
-                let expected = order
-                    .iter()
-                    .position(|&member| !failing[member])
-                    .map_or(order.as_slice(), |at| &order[..=at])
-                    .to_vec();
-                let issued = settle(pool.issue())?;
-                let tried = (0..members)
-                    .filter(|&member| fakes[member].calls.load(Ordering::Relaxed) != before[member])
-                    .collect::<Vec<_>>();
-                let mut wanted = expected.clone();
-                wanted.sort_unstable();
-                if tried != wanted {
-                    return Err(format!(
-                        "pool op {op}: issue tried {tried:?}, expected {wanted:?} from order {order:?}"
-                    ));
-                }
-                for &member in &expected {
-                    if failing[member] {
-                        model.cooling[member] = true;
-                    }
-                }
-                match issued {
-                    Ok(token) => {
-                        let winner = expected[expected.len() - 1];
-                        if failing[winner] || !token.starts_with(format!("m{winner}-").as_bytes()) {
-                            return Err(format!(
-                                "pool op {op}: issue returned {} with member {winner} last tried",
-                                String::from_utf8_lossy(&token)
-                            ));
-                        }
-                        if pool.rotation().current() != winner {
-                            return Err(format!(
-                                "pool op {op}: member {winner} issued but the active slot is {}",
-                                pool.rotation().current()
-                            ));
-                        }
-                        model.issued[winner] = Some(token);
-                        stats.issued += 1;
-                    }
-                    Err(_) if failing.iter().all(|&failing| failing) => stats.exhausted += 1,
-                    Err(error) => {
-                        return Err(format!(
-                            "pool op {op}: issue failed with {error} though a member was healthy"
-                        ));
-                    }
-                }
-            }
-            kind => {
-                let pick = rng.pick(members);
-                let (known, token) = match &model.issued[pick] {
-                    Some(token) if rng.below(4) != 0 => (Some(pick), token.clone()),
-                    _ => {
-                        stats.stale += 1;
-                        (None, STALE.to_vec())
-                    }
-                };
-                let owner = known.or_else(|| (members == 1).then_some(0));
-                let (recovered, expected) = if kind == 3 {
-                    let recovered = settle(pool.recover_unauthorized(&token))??;
-                    let expected = owner.is_some_and(|member| {
-                        fakes[member].recoverable.load(Ordering::Relaxed) || {
-                            model.cooling[member] = true;
-                            ready_besides(&model, member)
-                        }
-                    });
-                    (recovered, expected)
-                } else {
-                    let wait = match rng.below(3) {
-                        0 => None,
-                        1 => Some(HELD),
-                        _ => Some(Duration::ZERO),
-                    };
-                    let recovered = settle(pool.recover_throttled(&token, &wait))??;
-                    let expected = owner.is_some_and(|member| {
-                        if wait == Some(Duration::ZERO) {
-                            stats.released += 1;
-                        } else {
-                            stats.held += 1;
-                            model.cooling[member] = true;
-                        }
-                        ready_besides(&model, member)
-                    });
-                    (recovered, expected)
-                };
-                if recovered != expected {
-                    return Err(format!(
-                        "pool op {op}: rejecting {} (owner {owner:?}) reported recovered={recovered}, expected {expected}",
-                        String::from_utf8_lossy(&token)
-                    ));
-                }
-                if recovered {
-                    stats.recovered += 1;
-                }
-            }
-        }
-        let order =
-            check(pool.rotation(), &model).map_err(|message| format!("pool op {op}: {message}"))?;
-        for member in order {
-            *digest = fnv(*digest, &member.to_le_bytes());
-        }
+            2 => pool_issue(&pool, &mut model, stats),
+            kind => pool_reject(rng, &pool, &mut model, stats, kind == 3),
+        };
+        let order = step
+            .and_then(|()| check(pool.rotation(), &model))
+            .map_err(|message| format!("pool op {op}: {message}"))?;
+        digest = fold(digest, order);
     }
+    Ok(digest)
+}
+
+fn pool_issue(
+    pool: &Pool<Fake>,
+    model: &mut Model,
+    stats: &mut CredentialPoolStats,
+) -> Result<(), String> {
+    let fakes = pool.members();
+    let order = pool.rotation().order();
+    let (before, failing): (Vec<u64>, Vec<bool>) = fakes
+        .iter()
+        .map(|fake| {
+            (
+                fake.calls.load(Ordering::Relaxed),
+                fake.failing.load(Ordering::Relaxed),
+            )
+        })
+        .unzip();
+    let expected = order
+        .iter()
+        .position(|&member| !failing[member])
+        .map_or(order.as_slice(), |at| &order[..=at])
+        .to_vec();
+    let issued = settle(pool.issue())?;
+    let tried = (0..fakes.len())
+        .filter(|&member| fakes[member].calls.load(Ordering::Relaxed) != before[member])
+        .collect::<Vec<_>>();
+    let mut wanted = expected.clone();
+    wanted.sort_unstable();
+    if tried != wanted {
+        return Err(format!(
+            "issue tried {tried:?}, expected {wanted:?} from order {order:?}"
+        ));
+    }
+    for &member in &expected {
+        model.cooling[member] |= failing[member];
+    }
+    let token = match issued {
+        Ok(token) => token,
+        Err(_) if failing.iter().all(|&failing| failing) => {
+            stats.exhausted += 1;
+            return Ok(());
+        }
+        Err(error) => {
+            return Err(format!(
+                "issue failed with {error} though a member was healthy"
+            ));
+        }
+    };
+    let winner = expected
+        .last()
+        .copied()
+        .filter(|&winner| !failing[winner] && token.starts_with(format!("m{winner}-").as_bytes()))
+        .ok_or_else(|| {
+            format!(
+                "issue returned {} after trying {expected:?}",
+                String::from_utf8_lossy(&token)
+            )
+        })?;
+    let current = pool.rotation().current();
+    if current != winner {
+        return Err(format!(
+            "member {winner} issued but the active slot is {current}"
+        ));
+    }
+    model.issued[winner] = Some(token);
+    stats.issued += 1;
+    Ok(())
+}
+
+fn pool_reject(
+    rng: &mut Rng,
+    pool: &Pool<Fake>,
+    model: &mut Model,
+    stats: &mut CredentialPoolStats,
+    unauthorized: bool,
+) -> Result<(), String> {
+    let fakes = pool.members();
+    let pick = rng.pick(fakes.len());
+    let (known, token) = match &model.issued[pick] {
+        Some(token) if rng.below(4) != 0 => (Some(pick), token.clone()),
+        _ => {
+            stats.stale += 1;
+            (None, STALE.to_vec())
+        }
+    };
+    let owner = known.or_else(|| (fakes.len() == 1).then_some(0));
+    let (recovered, expected) = if unauthorized {
+        let recovered = settle(pool.recover_unauthorized(&token))??;
+        let expected = owner.is_some_and(|member| {
+            fakes[member].recoverable.load(Ordering::Relaxed) || {
+                model.cooling[member] = true;
+                model.ready_besides(member)
+            }
+        });
+        (recovered, expected)
+    } else {
+        let wait = match rng.below(3) {
+            0 => None,
+            1 => Some(HELD),
+            _ => Some(Duration::ZERO),
+        };
+        let recovered = settle(pool.recover_throttled(&token, &wait))??;
+        let expected = owner.is_some_and(|member| {
+            if wait == Some(Duration::ZERO) {
+                stats.released += 1;
+            } else {
+                stats.held += 1;
+                model.cooling[member] = true;
+            }
+            model.ready_besides(member)
+        });
+        (recovered, expected)
+    };
+    if recovered != expected {
+        return Err(format!(
+            "rejecting {} (owner {owner:?}) reported recovered={recovered}, expected {expected}",
+            String::from_utf8_lossy(&token)
+        ));
+    }
+    stats.recovered += u64::from(recovered);
     Ok(())
 }
 

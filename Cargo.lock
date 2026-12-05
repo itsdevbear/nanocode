@@ -701,6 +701,7 @@ version = "0.7.0"
 dependencies = [
  "nanocode-digest",
  "nanocode-platform",
+ "nanocode-trace",
 ]
 
 [[package]]

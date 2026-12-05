@@ -9,6 +9,8 @@ use nanocode_platform::{SystemTime, UNIX_EPOCH};
 
 pub mod sim;
 
+pub const UNHINTED_COOLDOWN: Duration = Duration::from_secs(60);
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct EmptyRotation;
 
@@ -20,6 +22,14 @@ impl std::fmt::Display for EmptyRotation {
 
 impl std::error::Error for EmptyRotation {}
 
+#[must_use]
+pub fn is_account_name(name: &str) -> bool {
+    !name.is_empty()
+        && name
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-' || byte == b'_')
+}
+
 #[cfg(not(target_family = "wasm"))]
 pub type CredentialFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
 
@@ -28,8 +38,8 @@ pub type CredentialFuture<'a, T> = Pin<Box<dyn Future<Output = T> + 'a>>;
 
 pub trait Credential: Send + Sync {
     type Issued: Sync;
-    type Throttle: Sync + ?Sized;
-    type Error: Send;
+    type Throttle: Sync;
+    type Error: Send + std::fmt::Display;
 
     fn issue(&self) -> CredentialFuture<'_, Result<Self::Issued, Self::Error>>;
 
@@ -98,6 +108,7 @@ impl<C: Credential> Pool<C> {
             let Err(error) = issued else {
                 return issued;
             };
+            nanocode_trace::warn!(target: "nanocode_credential_pool", member, error = %error, "a pooled credential failed to issue");
             if !sim::mutated(sim::Mutation::FailedIssueNotCooled) {
                 self.rotation.cool(member, None);
             }
@@ -113,7 +124,10 @@ impl<C: Credential> Pool<C> {
         match self.members[member].recover_unauthorized(rejected).await {
             Ok(true) => Ok(true),
             Ok(false) => Ok(self.rotation.cool(member, None)),
-            Err(_) if self.rotation.cool(member, None) => Ok(true),
+            Err(error) if self.rotation.cool(member, None) => {
+                nanocode_trace::warn!(target: "nanocode_credential_pool", member, error = %error, "a pooled credential failed to recover; rotating");
+                Ok(true)
+            }
             Err(error) => Err(error),
         }
     }
@@ -141,8 +155,8 @@ pub struct Rotation {
 
 #[derive(Default)]
 struct Slot {
-    cooling_until: AtomicU64,
-    issued: AtomicU64,
+    cooling_until_ms: AtomicU64,
+    issued_fingerprint: AtomicU64,
 }
 
 impl Rotation {
@@ -164,15 +178,15 @@ impl Rotation {
 
     #[must_use]
     pub fn order(&self) -> Vec<usize> {
-        let now = nanocode_platform::unix_millis();
+        let now_ms = nanocode_platform::unix_millis();
         let start = self.current();
         let len = self.slots.len();
         let cooling_first = sim::mutated(sim::Mutation::CoolingFirst);
         let mut order = (0..len)
             .map(|offset| {
                 let slot = (start + offset) % len;
-                let until = self.slots[slot].cooling_until.load(Ordering::Acquire);
-                ((until > now).then_some(until), slot)
+                let until_ms = self.slots[slot].cooling_until_ms.load(Ordering::Acquire);
+                ((until_ms > now_ms).then_some(until_ms), slot)
             })
             .collect::<Vec<_>>();
         order.sort_by_key(|&(cooling, _)| (cooling.is_some() != cooling_first, cooling));
@@ -182,9 +196,9 @@ impl Rotation {
     #[must_use]
     pub fn cooling_until(&self, slot: usize) -> Option<SystemTime> {
         assert!(slot < self.slots.len(), "a queried slot is in the rotation");
-        let until = self.slots[slot].cooling_until.load(Ordering::Acquire);
-        (until > nanocode_platform::unix_millis())
-            .then(|| UNIX_EPOCH + Duration::from_millis(until))
+        let until_ms = self.slots[slot].cooling_until_ms.load(Ordering::Acquire);
+        (until_ms > nanocode_platform::unix_millis())
+            .then(|| UNIX_EPOCH + Duration::from_millis(until_ms))
     }
 
     pub fn issued(&self, slot: usize, credential: &[u8]) {
@@ -193,7 +207,7 @@ impl Rotation {
             "an issuing slot is in the rotation"
         );
         self.slots[slot]
-            .issued
+            .issued_fingerprint
             .store(fingerprint(credential), Ordering::Release);
         self.cursor.store(slot, Ordering::Release);
     }
@@ -203,21 +217,21 @@ impl Rotation {
         let fingerprint = fingerprint(credential);
         self.slots
             .iter()
-            .position(|slot| slot.issued.load(Ordering::Acquire) == fingerprint)
+            .position(|slot| slot.issued_fingerprint.load(Ordering::Acquire) == fingerprint)
     }
 
     pub fn cool(&self, slot: usize, retry_after: Option<Duration>) -> bool {
         let len = self.slots.len();
         assert!(slot < len, "a cooling slot is in the rotation");
-        let wait =
+        let wait_ms =
             u64::try_from(retry_after.unwrap_or(self.cooldown).as_millis()).unwrap_or(u64::MAX);
-        let now = nanocode_platform::unix_millis();
+        let now_ms = nanocode_platform::unix_millis();
         self.slots[slot]
-            .cooling_until
-            .fetch_max(now.saturating_add(wait), Ordering::AcqRel);
+            .cooling_until_ms
+            .fetch_max(now_ms.saturating_add(wait_ms), Ordering::AcqRel);
         let next = (1..len)
             .map(|offset| (slot + offset) % len)
-            .find(|&other| self.slots[other].cooling_until.load(Ordering::Acquire) <= now);
+            .find(|&other| self.slots[other].cooling_until_ms.load(Ordering::Acquire) <= now_ms);
         match next {
             Some(_) if sim::mutated(sim::Mutation::CoolKeepsCursor) => true,
             Some(next) => {

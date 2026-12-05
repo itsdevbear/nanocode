@@ -3417,9 +3417,7 @@ impl ClaudeClient {
             if response.status() == nanocode_http::types::StatusCode::TOO_MANY_REQUESTS
                 && let (ClientAuth::Provider(provider), Some(headers)) =
                     (&self.auth, provider_headers.as_ref())
-                && let Some(credential) = headers
-                    .get(nanocode_http::types::header::AUTHORIZATION)
-                    .or_else(|| headers.get("x-api-key"))
+                && let Some(credential) = pool::credential(headers)
                 && !throttled.contains(credential)
                 && provider
                     .recover_throttled(headers, response.headers())
