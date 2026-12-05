@@ -26,6 +26,7 @@ mod claude_code;
 mod federation;
 #[cfg(not(target_family = "wasm"))]
 mod home;
+mod pool;
 mod root_region;
 mod subscription_identity;
 #[doc(hidden)]
@@ -44,6 +45,7 @@ pub use auth::{
 pub use federation::{ClaudeIdentityTokenSource, ClaudeTokenCache, ClaudeWorkloadIdentity};
 #[cfg(not(target_family = "wasm"))]
 pub use home::ClaudeHomeLogin;
+pub use pool::ClaudeAuthPool;
 pub use root_region::{RegionError, RootRegion, checksum as root_region_checksum};
 pub use thread::{
     CreateReason, MESSAGE_THREADS_BETA, MessageThread, THREAD_IDLE_EXPIRY, ThreadErrorCode,
@@ -220,7 +222,7 @@ impl nanocode_agent_types::BackendFailure for ClaudeError {
     }
 }
 
-fn retry_after(headers: &nanocode_http::types::header::HeaderMap) -> Option<Duration> {
+pub(crate) fn retry_after(headers: &nanocode_http::types::header::HeaderMap) -> Option<Duration> {
     if let Some(delay) = retry::retry_after_ms(headers) {
         return Some(delay);
     }
@@ -2572,6 +2574,14 @@ pub trait ClaudeAuthProvider: Send + Sync {
     ) -> ClaudeAuthFuture<'a, Result<bool, ClaudeAuthUnavailable>> {
         Box::pin(async { Ok(false) })
     }
+
+    fn recover_throttled<'a>(
+        &'a self,
+        _rejected: &'a nanocode_http::types::header::HeaderMap,
+        _response: &'a nanocode_http::types::header::HeaderMap,
+    ) -> ClaudeAuthFuture<'a, Result<bool, ClaudeAuthUnavailable>> {
+        Box::pin(async { Ok(false) })
+    }
 }
 
 #[derive(Debug)]
@@ -3360,6 +3370,7 @@ impl ClaudeClient {
         hedge: bool,
     ) -> Result<(HttpResponse, Vec<String>), ClaudeError> {
         let mut retried = false;
+        let mut throttled = Vec::new();
 
         let mut credentials = Vec::<String>::new();
         loop {
@@ -3468,6 +3479,18 @@ impl ClaudeClient {
                 && provider.recover_unauthorized(headers).await?
             {
                 retried = true;
+                continue;
+            }
+            if response.status() == nanocode_http::types::StatusCode::TOO_MANY_REQUESTS
+                && let (ClientAuth::Provider(provider), Some(headers)) =
+                    (&self.auth, provider_headers.as_ref())
+                && let Some(credential) = pool::credential(headers)
+                && !throttled.contains(credential)
+                && provider
+                    .recover_throttled(headers, response.headers())
+                    .await?
+            {
+                throttled.push(credential.clone());
                 continue;
             }
             if !response.status().is_success() {

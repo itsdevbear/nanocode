@@ -6,7 +6,7 @@ use super::RetryAfter;
 
 use super::api_error::{
     api_error_has_code, api_error_is_checkpoint_missing, api_error_is_connection_expired,
-    api_error_is_terminal, invalid_tool_schema_path, retryable_api_error,
+    api_error_is_terminal, api_error_throttle, invalid_tool_schema_path, retryable_api_error,
     retryable_api_error_received,
 };
 
@@ -368,6 +368,33 @@ impl ResponsesError {
             },
             error => error,
         };
+    }
+
+    pub(crate) fn throttled_for(&self) -> Option<Option<std::time::Duration>> {
+        match self {
+            Self::HttpRejected {
+                status: 429,
+                body,
+                retry_after,
+                ..
+            }
+            | Self::HandshakeRejected {
+                status: 429,
+                body,
+                retry_after,
+                ..
+            } => Some(
+                api_error_throttle(body)
+                    .flatten()
+                    .max(retry_after.map(RetryAfter::remaining_delay)),
+            ),
+            Self::HttpRejected { body, .. } | Self::HandshakeRejected { body, .. } => {
+                api_error_throttle(body)
+            }
+            Self::Api { event, retry_after } => api_error_throttle(event)
+                .map(|wait| wait.max(retry_after.map(RetryAfter::remaining_delay))),
+            _ => None,
+        }
     }
 
     #[must_use]
