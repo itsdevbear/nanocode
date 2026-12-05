@@ -620,6 +620,8 @@ default_table='
 1 credential_pool_twice pass --scenario credential_pool --twice
 1 canary_credential_pool_cool_keeps_cursor canary:8 --scenario credential_pool --mutation cool_keeps_cursor
 1 canary_credential_pool_cooling_first canary:8 --scenario credential_pool --mutation cooling_first
+1 canary_credential_pool_failed_issue_not_cooled canary:8 --scenario credential_pool --mutation failed_issue_not_cooled
+1 canary_credential_pool_sole_member_ignored canary:8 --scenario credential_pool --mutation sole_member_ignored
 8 holds pass --scenario holds
 2 holds_twice pass --scenario holds --twice
 1 canary_holds_forgets_answer canary:8 --scenario holds --mutation forgets_answer

@@ -1,40 +1,76 @@
 use std::{sync::Arc, time::Duration};
 
-use nanocode_credential_pool::Rotation;
+use nanocode_credential_pool::{Credential, CredentialFuture, Pool};
 
 use super::{OpenAiAuth, OpenAiAuthError, OpenAiAuthFuture, OpenAiAuthSnapshot, OpenAiAuthSource};
 
-pub(super) struct OpenAiAuthPool {
-    members: Box<[OpenAiAuth]>,
-    rotation: Rotation,
+struct Member(OpenAiAuth);
+
+impl Credential for Member {
+    type Issued = OpenAiAuthSnapshot;
+    type Throttle = Option<Duration>;
+    type Error = OpenAiAuthError;
+
+    fn issue(&self) -> CredentialFuture<'_, Result<OpenAiAuthSnapshot, OpenAiAuthError>> {
+        self.0.source.snapshot()
+    }
+
+    fn fingerprint(issued: &OpenAiAuthSnapshot) -> Result<&[u8], OpenAiAuthError> {
+        if issued.sends_bearer() {
+            Ok(issued.bearer().as_bytes())
+        } else {
+            Err(OpenAiAuthError::Unavailable(Arc::from("issued no bearer")))
+        }
+    }
+
+    fn recover_unauthorized<'a>(
+        &'a self,
+        rejected: &'a OpenAiAuthSnapshot,
+    ) -> CredentialFuture<'a, Result<bool, OpenAiAuthError>> {
+        Box::pin(async move { self.0.recover_unauthorized(rejected).await.map(|()| true) })
+    }
+
+    fn recover_throttled<'a>(
+        &'a self,
+        rejected: &'a OpenAiAuthSnapshot,
+        retry_after: &'a Option<Duration>,
+    ) -> CredentialFuture<'a, Result<bool, OpenAiAuthError>> {
+        self.0.source.recover_throttled(rejected, *retry_after)
+    }
+
+    fn wait(retry_after: &Option<Duration>) -> Option<Duration> {
+        *retry_after
+    }
+
+    fn exhausted(failures: Vec<(usize, OpenAiAuthError)>) -> OpenAiAuthError {
+        OpenAiAuthError::Unavailable(Arc::from(
+            failures
+                .iter()
+                .map(|(member, error)| format!("credential {member}: {error}"))
+                .collect::<Vec<_>>()
+                .join("; "),
+        ))
+    }
 }
+
+pub(super) struct OpenAiAuthPool(Pool<Member>);
 
 impl OpenAiAuthPool {
     pub(super) fn new(
         members: Vec<OpenAiAuth>,
         cooldown: Duration,
     ) -> Result<Self, OpenAiAuthError> {
-        let rotation = Rotation::new(members.len(), cooldown)
-            .map_err(|error| OpenAiAuthError::Unavailable(Arc::from(error.to_string())))?;
-        Ok(Self {
-            members: members.into_boxed_slice(),
-            rotation,
-        })
-    }
-
-    fn issuer(&self, rejected: &OpenAiAuthSnapshot) -> Option<usize> {
-        rejected
-            .sends_bearer()
-            .then(|| self.rotation.slot_of(rejected.bearer().as_bytes()))
-            .flatten()
+        Pool::new(members.into_iter().map(Member).collect(), cooldown)
+            .map(Self)
+            .map_err(|error| OpenAiAuthError::Unavailable(Arc::from(error.to_string())))
     }
 }
 
 impl OpenAiAuthSource for OpenAiAuthPool {
     fn validate(&self) -> Result<(), OpenAiAuthError> {
         let mut first = None;
-        for member in &self.members {
-            match member.validate() {
+        for member in self.0.members() {
+            match member.0.validate() {
                 Ok(()) => return Ok(()),
                 Err(error) => {
                     first.get_or_insert(error);
@@ -45,26 +81,7 @@ impl OpenAiAuthSource for OpenAiAuthPool {
     }
 
     fn snapshot(&self) -> OpenAiAuthFuture<'_, Result<OpenAiAuthSnapshot, OpenAiAuthError>> {
-        Box::pin(async move {
-            let mut reasons = Vec::new();
-            for member in self.rotation.order() {
-                match self.members[member].snapshot().await {
-                    Ok(snapshot) if snapshot.sends_bearer() => {
-                        self.rotation.issued(member, snapshot.bearer().as_bytes());
-                        return Ok(snapshot);
-                    }
-                    Ok(_) => {
-                        reasons.push(format!("credential {member} issued no bearer"));
-                        self.rotation.cool(member, None);
-                    }
-                    Err(error) => {
-                        reasons.push(format!("credential {member}: {error}"));
-                        self.rotation.cool(member, None);
-                    }
-                }
-            }
-            Err(OpenAiAuthError::Unavailable(Arc::from(reasons.join("; "))))
-        })
+        Box::pin(self.0.issue())
     }
 
     fn recover_unauthorized(
@@ -73,15 +90,12 @@ impl OpenAiAuthSource for OpenAiAuthPool {
     ) -> OpenAiAuthFuture<'_, Result<(), OpenAiAuthError>> {
         let rejected = rejected.clone();
         Box::pin(async move {
-            let Some(member) = self.issuer(&rejected) else {
-                return Err(OpenAiAuthError::LoginRequired(Arc::from(
-                    "the rejected credential is not in this pool",
-                )));
-            };
-            match self.members[member].recover_unauthorized(&rejected).await {
-                Ok(()) => Ok(()),
-                Err(_) if self.rotation.cool(member, None) => Ok(()),
-                Err(error) => Err(error),
+            if self.0.recover_unauthorized(&rejected).await? {
+                Ok(())
+            } else {
+                Err(OpenAiAuthError::LoginRequired(Arc::from(
+                    "no pooled credential can replace the rejected one",
+                )))
             }
         })
     }
@@ -92,17 +106,6 @@ impl OpenAiAuthSource for OpenAiAuthPool {
         retry_after: Option<Duration>,
     ) -> OpenAiAuthFuture<'_, Result<bool, OpenAiAuthError>> {
         let rejected = rejected.clone();
-        Box::pin(async move {
-            let Some(member) = self.issuer(&rejected) else {
-                return Ok(false);
-            };
-            if self.members[member]
-                .recover_throttled(&rejected, retry_after)
-                .await?
-            {
-                return Ok(true);
-            }
-            Ok(self.rotation.cool(member, retry_after))
-        })
+        Box::pin(async move { self.0.recover_throttled(&rejected, &retry_after).await })
     }
 }

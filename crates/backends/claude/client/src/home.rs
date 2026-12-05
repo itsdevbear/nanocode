@@ -440,6 +440,15 @@ impl HomeFirst {
         }
         false
     }
+
+    async fn owner(
+        &self,
+        rejected: &nanocode_http::types::header::HeaderMap,
+    ) -> Option<Arc<ClaudeAuthPool>> {
+        let accounts = self.accounts.get();
+        let pool = accounts.pool.clone()?;
+        (pool.member_of(rejected).is_some() || Self::signed_in(&accounts).await).then_some(pool)
+    }
 }
 
 impl ClaudeAuthProvider for HomeFirst {
@@ -470,11 +479,9 @@ impl ClaudeAuthProvider for HomeFirst {
         rejected: &'a nanocode_http::types::header::HeaderMap,
     ) -> ClaudeAuthFuture<'a, Result<bool, ClaudeAuthUnavailable>> {
         Box::pin(async move {
-            match self.accounts.get().pool.clone() {
-                Some(pool) if pool.member_of(rejected).is_some() => {
-                    pool.recover_unauthorized(rejected).await
-                }
-                _ => self.fallback.recover_unauthorized(rejected).await,
+            match self.owner(rejected).await {
+                Some(pool) => pool.recover_unauthorized(rejected).await,
+                None => self.fallback.recover_unauthorized(rejected).await,
             }
         })
     }
@@ -485,11 +492,9 @@ impl ClaudeAuthProvider for HomeFirst {
         response: &'a nanocode_http::types::header::HeaderMap,
     ) -> ClaudeAuthFuture<'a, Result<bool, ClaudeAuthUnavailable>> {
         Box::pin(async move {
-            match self.accounts.get().pool.clone() {
-                Some(pool) if pool.member_of(rejected).is_some() => {
-                    pool.recover_throttled(rejected, response).await
-                }
-                _ => self.fallback.recover_throttled(rejected, response).await,
+            match self.owner(rejected).await {
+                Some(pool) => pool.recover_throttled(rejected, response).await,
+                None => self.fallback.recover_throttled(rejected, response).await,
             }
         })
     }

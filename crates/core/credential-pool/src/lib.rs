@@ -1,4 +1,6 @@
 use std::{
+    future::Future,
+    pin::Pin,
     sync::atomic::{AtomicU64, AtomicUsize, Ordering},
     time::Duration,
 };
@@ -17,6 +19,125 @@ impl std::fmt::Display for EmptyRotation {
 }
 
 impl std::error::Error for EmptyRotation {}
+
+#[cfg(not(target_family = "wasm"))]
+pub type CredentialFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
+
+#[cfg(target_family = "wasm")]
+pub type CredentialFuture<'a, T> = Pin<Box<dyn Future<Output = T> + 'a>>;
+
+pub trait Credential: Send + Sync {
+    type Issued: Sync;
+    type Throttle: Sync + ?Sized;
+    type Error: Send;
+
+    fn issue(&self) -> CredentialFuture<'_, Result<Self::Issued, Self::Error>>;
+
+    fn fingerprint(issued: &Self::Issued) -> Result<&[u8], Self::Error>;
+
+    fn recover_unauthorized<'a>(
+        &'a self,
+        rejected: &'a Self::Issued,
+    ) -> CredentialFuture<'a, Result<bool, Self::Error>>;
+
+    fn recover_throttled<'a>(
+        &'a self,
+        rejected: &'a Self::Issued,
+        throttle: &'a Self::Throttle,
+    ) -> CredentialFuture<'a, Result<bool, Self::Error>>;
+
+    fn wait(throttle: &Self::Throttle) -> Option<Duration>;
+
+    fn exhausted(failures: Vec<(usize, Self::Error)>) -> Self::Error;
+}
+
+pub struct Pool<C> {
+    members: Box<[C]>,
+    rotation: Rotation,
+}
+
+impl<C: Credential> Pool<C> {
+    pub fn new(members: Vec<C>, cooldown: Duration) -> Result<Self, EmptyRotation> {
+        Ok(Self {
+            rotation: Rotation::new(members.len(), cooldown)?,
+            members: members.into_boxed_slice(),
+        })
+    }
+
+    #[must_use]
+    pub fn members(&self) -> &[C] {
+        &self.members
+    }
+
+    #[must_use]
+    pub const fn rotation(&self) -> &Rotation {
+        &self.rotation
+    }
+
+    #[must_use]
+    pub fn member_of(&self, issued: &C::Issued) -> Option<usize> {
+        C::fingerprint(issued)
+            .ok()
+            .and_then(|credential| self.rotation.slot_of(credential))
+    }
+
+    fn owner(&self, rejected: &C::Issued) -> Option<usize> {
+        self.member_of(rejected).or_else(|| {
+            (self.members.len() == 1 && !sim::mutated(sim::Mutation::SoleMemberIgnored))
+                .then_some(0)
+        })
+    }
+
+    pub async fn issue(&self) -> Result<C::Issued, C::Error> {
+        let mut failures = Vec::new();
+        for member in self.rotation.order() {
+            let error = match self.members[member].issue().await {
+                Ok(issued) => match C::fingerprint(&issued) {
+                    Ok(credential) => {
+                        self.rotation.issued(member, credential);
+                        return Ok(issued);
+                    }
+                    Err(error) => error,
+                },
+                Err(error) => error,
+            };
+            if !sim::mutated(sim::Mutation::FailedIssueNotCooled) {
+                self.rotation.cool(member, None);
+            }
+            failures.push((member, error));
+        }
+        Err(C::exhausted(failures))
+    }
+
+    pub async fn recover_unauthorized(&self, rejected: &C::Issued) -> Result<bool, C::Error> {
+        let Some(member) = self.owner(rejected) else {
+            return Ok(false);
+        };
+        match self.members[member].recover_unauthorized(rejected).await {
+            Ok(true) => Ok(true),
+            Ok(false) => Ok(self.rotation.cool(member, None)),
+            Err(_) if self.rotation.cool(member, None) => Ok(true),
+            Err(error) => Err(error),
+        }
+    }
+
+    pub async fn recover_throttled(
+        &self,
+        rejected: &C::Issued,
+        throttle: &C::Throttle,
+    ) -> Result<bool, C::Error> {
+        let Some(member) = self.owner(rejected) else {
+            return Ok(false);
+        };
+        if self.members[member]
+            .recover_throttled(rejected, throttle)
+            .await?
+        {
+            return Ok(true);
+        }
+        Ok(self.rotation.cool(member, C::wait(throttle)))
+    }
+}
 
 pub struct Rotation {
     cursor: AtomicUsize,
@@ -40,16 +161,6 @@ impl Rotation {
             cooldown,
             slots: (0..len).map(|_| Slot::default()).collect(),
         })
-    }
-
-    #[must_use]
-    pub fn len(&self) -> usize {
-        self.slots.len()
-    }
-
-    #[must_use]
-    pub const fn is_empty(&self) -> bool {
-        false
     }
 
     #[must_use]

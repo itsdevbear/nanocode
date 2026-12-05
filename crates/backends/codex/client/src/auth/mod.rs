@@ -429,13 +429,12 @@ fn load_chatgpt_home() -> Result<OpenAiAuth, OpenAiAuthError> {
             }
         }
     }
-    match members.len() {
-        0 => Err(OpenAiAuthError::LoginRequired(Arc::from(
+    if members.is_empty() {
+        return Err(OpenAiAuthError::LoginRequired(Arc::from(
             "no ChatGPT login could be loaded; sign in with /login codex",
-        ))),
-        1 => Ok(members.remove(0)),
-        _ => OpenAiAuth::pool(members, UNHINTED_COOLDOWN),
+        )));
     }
+    OpenAiAuth::pool(members, UNHINTED_COOLDOWN)
 }
 
 #[cfg(not(target_family = "wasm"))]
