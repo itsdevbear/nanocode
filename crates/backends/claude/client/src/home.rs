@@ -7,13 +7,16 @@ use std::{
     time::Duration,
 };
 
+use nanocode_credential_pool::{UNHINTED_COOLDOWN, is_account_name};
 use nanocode_executor::{TcpListener, TcpStream};
+use nanocode_http::types::header::HeaderMap;
 use nanocode_io::{AsyncReadExt as _, AsyncWriteExt as _};
 use nanocode_platform::Revisioned;
+use nanocode_sync::Atom;
 use serde::{Deserialize, Serialize};
 
 use crate::{
-    ClaudeAuthFuture, ClaudeAuthProvider, ClaudeAuthUnavailable,
+    ClaudeAuthFuture, ClaudeAuthPool, ClaudeAuthProvider, ClaudeAuthUnavailable,
     subscription::{
         ClaudeLoginMode, ClaudeSubscription, ClaudeSubscriptionCommit, ClaudeSubscriptionConfig,
         ClaudeSubscriptionError, ClaudeSubscriptionHost, ClaudeSubscriptionHostError,
@@ -26,6 +29,7 @@ mod login;
 
 const FILE: &str = "claude.json";
 const KEY: &str = "claude";
+const ACCOUNT_PREFIX: &str = "claude/";
 const CALLBACK_PATH: &str = "/callback";
 const MAX_CALLBACK_BYTES: usize = 16 * 1024;
 const SIGNED_IN: &str = "<!doctype html><title>nanocode</title><p>Signed in to Claude. You can close this tab and return to nanocode.</p>";
@@ -162,17 +166,52 @@ impl ClaudeSubscriptionHost for HomeHost {
     }
 }
 
-impl ClaudeSubscription {
-    pub fn home() -> Result<Self, ClaudeSubscriptionError> {
+impl HomeHost {
+    fn home() -> Result<Arc<Self>, ClaudeSubscriptionError> {
         let home =
             nanocode_home::AgentHome::from_env().map_err(|_| ClaudeSubscriptionError::Host)?;
         nanocode_tls::install_default_rustls_crypto_provider();
+        Ok(Arc::new(Self {
+            path: home.nanocode_home().join(FILE),
+            http: nanocode_http::client(),
+        }))
+    }
+
+    fn accounts(path: &Path) -> io::Result<(u64, Vec<String>)> {
+        let revision = Revisioned::new(path).read()?;
+        let keys = Self::parse(revision.bytes.as_deref())?
+            .into_iter()
+            .filter(|(key, entry)| {
+                entry.payload.is_some() && (key == KEY || key.starts_with(ACCOUNT_PREFIX))
+            })
+            .map(|(key, _)| key)
+            .collect();
+        Ok((revision.number, keys))
+    }
+
+    fn accounts_after(path: &Path, known: Option<u64>) -> io::Result<Option<(u64, Vec<String>)>> {
+        if known == Some(Revisioned::new(path).current()?) {
+            return Ok(None);
+        }
+        Self::accounts(path).map(Some)
+    }
+}
+
+fn account_key(name: &str) -> Result<String, ClaudeSubscriptionError> {
+    is_account_name(name)
+        .then(|| format!("{ACCOUNT_PREFIX}{name}"))
+        .ok_or(ClaudeSubscriptionError::Invalid)
+}
+
+impl ClaudeSubscription {
+    pub fn home() -> Result<Self, ClaudeSubscriptionError> {
+        Self::new(HomeHost::home()?, KEY, ClaudeSubscriptionConfig::default())
+    }
+
+    pub fn home_account(name: &str) -> Result<Self, ClaudeSubscriptionError> {
         Self::new(
-            Arc::new(HomeHost {
-                path: home.nanocode_home().join(FILE),
-                http: nanocode_http::client(),
-            }),
-            KEY,
+            HomeHost::home()?,
+            account_key(name)?,
             ClaudeSubscriptionConfig::default(),
         )
     }
@@ -192,11 +231,17 @@ struct LoopbackCallback {
 
 impl ClaudeHomeLogin {
     pub async fn start() -> Result<Self, ClaudeSubscriptionError> {
-        login::start(false).await
+        login::start(ClaudeSubscription::home()?, false).await
     }
 
     pub async fn start_with_paste_fallback() -> Result<Self, ClaudeSubscriptionError> {
-        login::start(true).await
+        login::start(ClaudeSubscription::home()?, true).await
+    }
+
+    pub async fn start_account_with_paste_fallback(
+        name: &str,
+    ) -> Result<Self, ClaudeSubscriptionError> {
+        login::start(ClaudeSubscription::home_account(name)?, true).await
     }
 
     pub fn requires_paste(&self) -> bool {
@@ -261,39 +306,142 @@ async fn reply(stream: &mut TcpStream, status: u16, body: &str) {
     drop(stream.shutdown().await);
 }
 
+struct HomeAccount(ClaudeSubscription);
+
+impl ClaudeAuthProvider for HomeAccount {
+    fn headers(&self) -> ClaudeAuthFuture<'_, Result<HeaderMap, ClaudeAuthUnavailable>> {
+        Box::pin(async move {
+            self.0
+                .ready_headers()
+                .await
+                .unwrap_or(Err(ClaudeSubscriptionError::LoginRequired))
+                .map_err(|error| ClaudeAuthUnavailable::new(error.to_string()))
+        })
+    }
+
+    fn recover_unauthorized<'a>(
+        &'a self,
+        rejected: &'a HeaderMap,
+    ) -> ClaudeAuthFuture<'a, Result<bool, ClaudeAuthUnavailable>> {
+        self.0.recover_unauthorized(rejected)
+    }
+}
+
+struct HomePool {
+    keys: Vec<String>,
+    subscriptions: Vec<ClaudeSubscription>,
+    members: ClaudeAuthPool,
+}
+
+impl HomePool {
+    fn new(host: &Arc<HomeHost>, keys: Vec<String>) -> Result<Self, ClaudeAuthUnavailable> {
+        let subscriptions = keys
+            .iter()
+            .map(|key| {
+                ClaudeSubscription::new(
+                    Arc::clone(host) as Arc<dyn ClaudeSubscriptionHost>,
+                    key.clone(),
+                    ClaudeSubscriptionConfig::default(),
+                )
+                .map_err(|error| ClaudeAuthUnavailable::new(format!("{key}: {error}")))
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+        let members = ClaudeAuthPool::new(
+            subscriptions
+                .iter()
+                .map(|subscription| {
+                    Arc::new(HomeAccount(subscription.clone())) as Arc<dyn ClaudeAuthProvider>
+                })
+                .collect(),
+            UNHINTED_COOLDOWN,
+        )?;
+        Ok(Self {
+            keys,
+            subscriptions,
+            members,
+        })
+    }
+
+    async fn signed_in(&self) -> bool {
+        for subscription in &self.subscriptions {
+            if matches!(
+                subscription.status().await,
+                Ok(ClaudeSubscriptionStatus::Authenticated { .. })
+            ) {
+                return true;
+            }
+        }
+        false
+    }
+}
+
+#[derive(Default)]
+struct HomeAccounts {
+    revision: Option<u64>,
+    pool: Option<Arc<HomePool>>,
+}
+
 pub(crate) struct HomeFirst {
-    home: Option<ClaudeSubscription>,
+    home: Option<Arc<HomeHost>>,
+    accounts: Atom<HomeAccounts>,
     fallback: Arc<dyn ClaudeAuthProvider>,
 }
 
 impl HomeFirst {
     pub(crate) fn new(fallback: Arc<dyn ClaudeAuthProvider>) -> Self {
         Self {
-            home: ClaudeSubscription::home().ok(),
+            home: HomeHost::home().ok(),
+            accounts: Atom::default(),
             fallback,
         }
     }
 
-    async fn signed_in(&self) -> Option<&ClaudeSubscription> {
-        let home = self.home.as_ref()?;
-        matches!(
-            home.status().await,
-            Ok(ClaudeSubscriptionStatus::Authenticated { .. })
-        )
-        .then_some(home)
+    async fn pool(&self) -> Result<Option<Arc<HomePool>>, ClaudeAuthUnavailable> {
+        let current = self.accounts.get();
+        let Some(host) = &self.home else {
+            return Ok(current.pool.clone());
+        };
+        let (path, known) = (host.path.clone(), current.revision);
+        let scanned =
+            nanocode_platform::spawn_blocking(move || HomeHost::accounts_after(&path, known))
+                .await
+                .map_err(|error| ClaudeAuthUnavailable::new(error.to_string()))?
+                .map_err(|error| {
+                    ClaudeAuthUnavailable::new(format!(
+                        "{} is unreadable: {error}",
+                        host.path.display()
+                    ))
+                })?;
+        let Some((revision, keys)) = scanned else {
+            return Ok(current.pool.clone());
+        };
+        let pool = match &current.pool {
+            Some(pool) if pool.keys == keys => Some(Arc::clone(pool)),
+            _ if keys.is_empty() => None,
+            _ => Some(Arc::new(HomePool::new(host, keys)?)),
+        };
+        self.accounts.set(HomeAccounts {
+            revision: Some(revision),
+            pool: pool.clone(),
+        });
+        Ok(pool)
+    }
+
+    async fn owner(&self, rejected: &HeaderMap) -> Option<Arc<HomePool>> {
+        let pool = self.accounts.get().pool.clone()?;
+        (pool.members.member_of(rejected).is_some() || pool.signed_in().await).then_some(pool)
     }
 }
 
 impl ClaudeAuthProvider for HomeFirst {
-    fn headers(
-        &self,
-    ) -> ClaudeAuthFuture<'_, Result<nanocode_http::types::header::HeaderMap, ClaudeAuthUnavailable>>
-    {
+    fn headers(&self) -> ClaudeAuthFuture<'_, Result<HeaderMap, ClaudeAuthUnavailable>> {
         Box::pin(async move {
-            if let Some(home) = &self.home
-                && let Some(headers) = home.ready_headers().await
-            {
-                return headers.map_err(|error| ClaudeAuthUnavailable::new(error.to_string()));
+            if let Some(pool) = self.pool().await? {
+                match pool.members.headers().await {
+                    Ok(headers) => return Ok(headers),
+                    Err(error) if pool.signed_in().await => return Err(error),
+                    Err(_) => {}
+                }
             }
             self.fallback.headers().await.map_err(|error| {
                 ClaudeAuthUnavailable::new(format!(
@@ -306,12 +454,25 @@ impl ClaudeAuthProvider for HomeFirst {
 
     fn recover_unauthorized<'a>(
         &'a self,
-        rejected: &'a nanocode_http::types::header::HeaderMap,
+        rejected: &'a HeaderMap,
     ) -> ClaudeAuthFuture<'a, Result<bool, ClaudeAuthUnavailable>> {
         Box::pin(async move {
-            match self.signed_in().await {
-                Some(home) => home.recover_unauthorized(rejected).await,
+            match self.owner(rejected).await {
+                Some(pool) => pool.members.recover_unauthorized(rejected).await,
                 None => self.fallback.recover_unauthorized(rejected).await,
+            }
+        })
+    }
+
+    fn recover_throttled<'a>(
+        &'a self,
+        rejected: &'a HeaderMap,
+        response: &'a HeaderMap,
+    ) -> ClaudeAuthFuture<'a, Result<bool, ClaudeAuthUnavailable>> {
+        Box::pin(async move {
+            match self.owner(rejected).await {
+                Some(pool) => pool.members.recover_throttled(rejected, response).await,
+                None => self.fallback.recover_throttled(rejected, response).await,
             }
         })
     }

@@ -7,6 +7,7 @@ use std::{
 
 #[cfg(not(target_family = "wasm"))]
 mod chatgpt;
+mod pool;
 mod subscription;
 
 #[cfg(not(target_family = "wasm"))]
@@ -181,6 +182,14 @@ pub trait OpenAiAuthSource: Send + Sync {
         &self,
         rejected: &OpenAiAuthSnapshot,
     ) -> OpenAiAuthFuture<'_, Result<(), OpenAiAuthError>>;
+
+    fn recover_throttled(
+        &self,
+        _rejected: &OpenAiAuthSnapshot,
+        _retry_after: Option<std::time::Duration>,
+    ) -> OpenAiAuthFuture<'_, Result<bool, OpenAiAuthError>> {
+        Box::pin(ready(Ok(false)))
+    }
 }
 
 #[derive(Clone)]
@@ -271,6 +280,41 @@ impl OpenAiAuth {
     ) -> Result<(), OpenAiAuthError> {
         self.source.recover_unauthorized(rejected).await
     }
+
+    pub async fn recover_throttled(
+        &self,
+        rejected: &OpenAiAuthSnapshot,
+        retry_after: Option<std::time::Duration>,
+    ) -> Result<bool, OpenAiAuthError> {
+        self.source.recover_throttled(rejected, retry_after).await
+    }
+
+    pub fn pool(
+        members: Vec<Self>,
+        cooldown: std::time::Duration,
+    ) -> Result<Self, OpenAiAuthError> {
+        let mode = members.first().map(Self::mode).ok_or_else(|| {
+            OpenAiAuthError::Unavailable(Arc::from(
+                nanocode_credential_pool::EmptyRotation.to_string(),
+            ))
+        })?;
+        if members.iter().any(|member| member.mode != mode) {
+            return Err(OpenAiAuthError::Unavailable(Arc::from(
+                "a credential pool cannot mix API keys and ChatGPT logins",
+            )));
+        }
+        if members.iter().any(Self::is_gateway_managed) {
+            return Err(OpenAiAuthError::Unavailable(Arc::from(
+                "a credential pool cannot rotate gateway-managed credentials",
+            )));
+        }
+        let source = pool::OpenAiAuthPool::new(members, cooldown)?;
+        Ok(Self {
+            mode,
+            source: Arc::new(source),
+            gateway_managed: false,
+        })
+    }
 }
 
 impl fmt::Debug for OpenAiAuth {
@@ -303,6 +347,85 @@ pub fn chatgpt_auth_file() -> Result<std::path::PathBuf, nanocode_home::HomeErro
 }
 
 #[cfg(not(target_family = "wasm"))]
+const CHATGPT_ACCOUNTS: &str = "chatgpt-accounts";
+
+#[cfg(not(target_family = "wasm"))]
+pub fn chatgpt_account_file(name: &str) -> std::io::Result<std::path::PathBuf> {
+    if !nanocode_credential_pool::is_account_name(name) {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "a ChatGPT account name uses only letters, digits, '-' and '_'",
+        ));
+    }
+    Ok(chatgpt_accounts_dir()?.join(format!("{name}.json")))
+}
+
+#[cfg(not(target_family = "wasm"))]
+fn chatgpt_accounts_dir() -> std::io::Result<std::path::PathBuf> {
+    Ok(nanocode_home::AgentHome::from_env()
+        .map_err(std::io::Error::other)?
+        .nanocode_home()
+        .join(CHATGPT_ACCOUNTS))
+}
+
+#[cfg(not(target_family = "wasm"))]
+fn chatgpt_accounts() -> std::io::Result<Vec<(String, std::path::PathBuf)>> {
+    let entries = match std::fs::read_dir(chatgpt_accounts_dir()?) {
+        Ok(entries) => entries,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(error) => return Err(error),
+    };
+    let mut accounts = Vec::new();
+    for entry in entries {
+        let path = entry?.path();
+        if path
+            .extension()
+            .is_some_and(|extension| extension == "json")
+            && let Some(name) = path.file_stem().and_then(|stem| stem.to_str())
+            && nanocode_credential_pool::is_account_name(name)
+        {
+            accounts.push((name.to_owned(), path));
+        }
+    }
+    accounts.sort_unstable();
+    Ok(accounts)
+}
+
+#[cfg(not(target_family = "wasm"))]
+fn load_chatgpt_home() -> Result<OpenAiAuth, OpenAiAuthError> {
+    let path = chatgpt_auth_file()
+        .map_err(|error| OpenAiAuthError::Unavailable(Arc::from(error.to_string())))?;
+    let accounts = chatgpt_accounts()
+        .map_err(|error| OpenAiAuthError::Unavailable(Arc::from(error.to_string())))?;
+    let mut members = Vec::new();
+    match load_chatgpt_auth(&path) {
+        Ok(auth) => members.push(auth),
+        Err(error) if accounts.is_empty() => {
+            return Err(OpenAiAuthError::LoginRequired(Arc::from(format!(
+                "{error}; sign in with /login codex"
+            ))));
+        }
+        Err(error) if path.exists() => {
+            nanocode_trace::warn!(target: "nanocode_codex", error = %error, "skipping the default ChatGPT login");
+        }
+        Err(_) => {}
+    }
+    members.extend(accounts.into_iter().filter_map(|(name, path)| {
+        load_chatgpt_auth(path)
+            .inspect_err(|error| {
+                nanocode_trace::warn!(target: "nanocode_codex", account = %name, error = %error, "skipping a ChatGPT account login");
+            })
+            .ok()
+    }));
+    if members.is_empty() {
+        return Err(OpenAiAuthError::LoginRequired(Arc::from(
+            "no ChatGPT login could be loaded; sign in with /login codex",
+        )));
+    }
+    OpenAiAuth::pool(members, nanocode_credential_pool::UNHINTED_COOLDOWN)
+}
+
+#[cfg(not(target_family = "wasm"))]
 #[derive(Default)]
 struct ChatGptHomeAuth {
     loaded: nanocode_sync::OnceCell<OpenAiAuth>,
@@ -313,18 +436,9 @@ impl ChatGptHomeAuth {
     async fn load(&self) -> Result<&OpenAiAuth, OpenAiAuthError> {
         self.loaded
             .get_or_try_init(|| async {
-                nanocode_platform::spawn_blocking(|| {
-                    let path = chatgpt_auth_file().map_err(|error| {
-                        OpenAiAuthError::Unavailable(Arc::from(error.to_string()))
-                    })?;
-                    load_chatgpt_auth(path).map_err(|error| {
-                        OpenAiAuthError::LoginRequired(Arc::from(format!(
-                            "{error}; sign in with /login codex"
-                        )))
-                    })
-                })
-                .await
-                .map_err(|error| OpenAiAuthError::Unavailable(Arc::from(error.to_string())))?
+                nanocode_platform::spawn_blocking(load_chatgpt_home)
+                    .await
+                    .map_err(|error| OpenAiAuthError::Unavailable(Arc::from(error.to_string())))?
             })
             .await
     }
@@ -346,6 +460,20 @@ impl OpenAiAuthSource for ChatGptHomeAuth {
     ) -> OpenAiAuthFuture<'_, Result<(), OpenAiAuthError>> {
         let rejected = rejected.clone();
         Box::pin(async move { self.load().await?.recover_unauthorized(&rejected).await })
+    }
+
+    fn recover_throttled(
+        &self,
+        rejected: &OpenAiAuthSnapshot,
+        retry_after: Option<std::time::Duration>,
+    ) -> OpenAiAuthFuture<'_, Result<bool, OpenAiAuthError>> {
+        let rejected = rejected.clone();
+        Box::pin(async move {
+            self.load()
+                .await?
+                .recover_throttled(&rejected, retry_after)
+                .await
+        })
     }
 }
 
