@@ -56,7 +56,7 @@ mod httpserver;
 mod imports;
 mod inboxstress;
 mod interpdrop;
-mod credentialpool;
+mod credential_pool;
 mod kvlease;
 mod lease;
 mod live;
@@ -184,7 +184,7 @@ use crate::{
     imports::{ImportsMutation, ImportsStats},
     inboxstress::{InboxStressMutation, InboxStressStats},
     interpdrop::{InterpDropMutation, InterpDropStats},
-    credentialpool::{CredentialPoolMutation, CredentialPoolStats},
+    credential_pool::{CredentialPoolMutation, CredentialPoolStats},
     kvlease::{KvLeaseMutation, KvLeaseStats},
     lease::{LeaseMutation, LeaseStats},
     live::{LiveMutation, LiveStats},
@@ -1217,7 +1217,7 @@ fn scenario_replay(seed: u64, args: &Args) -> String {
         return interpdrop::replay(seed, args.interp_drop);
     }
     if args.scenario == Scenario::CredentialPool {
-        return credentialpool::replay(seed, args.credential_pool);
+        return credential_pool::replay(seed, args.credential_pool);
     }
     if args.scenario == Scenario::HeldAwait {
         return heldawait::replay(seed, args.held_await);
@@ -2279,7 +2279,7 @@ fn judge_one(seed: u64, args: &Args, totals: &mut Totals, caught: &mut Caught) -
             args.options.verbose,
             &mut totals.interp_drop_totals,
         ),
-        Scenario::CredentialPool => credentialpool::judge(
+        Scenario::CredentialPool => credential_pool::judge(
             seed,
             args.credential_pool,
             args.twice,
@@ -3269,7 +3269,7 @@ fn main() -> ExitCode {
         );
     }
     if args.scenario == Scenario::CredentialPool {
-        return credentialpool::report(
+        return credential_pool::report(
             &args.seeds,
             passed,
             failed,
