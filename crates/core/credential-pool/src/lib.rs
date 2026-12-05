@@ -91,15 +91,12 @@ impl<C: Credential> Pool<C> {
     pub async fn issue(&self) -> Result<C::Issued, C::Error> {
         let mut failures = Vec::new();
         for member in self.rotation.order() {
-            let error = match self.members[member].issue().await {
-                Ok(issued) => match C::fingerprint(&issued) {
-                    Ok(credential) => {
-                        self.rotation.issued(member, credential);
-                        return Ok(issued);
-                    }
-                    Err(error) => error,
-                },
-                Err(error) => error,
+            let issued = self.members[member].issue().await.and_then(|issued| {
+                self.rotation.issued(member, C::fingerprint(&issued)?);
+                Ok(issued)
+            });
+            let Err(error) = issued else {
+                return issued;
             };
             if !sim::mutated(sim::Mutation::FailedIssueNotCooled) {
                 self.rotation.cool(member, None);
@@ -129,13 +126,10 @@ impl<C: Credential> Pool<C> {
         let Some(member) = self.owner(rejected) else {
             return Ok(false);
         };
-        if self.members[member]
+        Ok(self.members[member]
             .recover_throttled(rejected, throttle)
             .await?
-        {
-            return Ok(true);
-        }
-        Ok(self.rotation.cool(member, C::wait(throttle)))
+            || self.rotation.cool(member, C::wait(throttle)))
     }
 }
 
@@ -170,39 +164,35 @@ impl Rotation {
 
     #[must_use]
     pub fn order(&self) -> Vec<usize> {
-        let now = now_millis();
+        let now = nanocode_platform::unix_millis();
         let start = self.current();
         let len = self.slots.len();
-        let mut ready = Vec::with_capacity(len);
-        let mut cooling = Vec::new();
-        for slot in (0..len).map(|offset| (start + offset) % len) {
-            let until = self.slots[slot].cooling_until.load(Ordering::Acquire);
-            if until <= now {
-                ready.push(slot);
-            } else {
-                cooling.push((until, slot));
-            }
-        }
-        cooling.sort_unstable();
-        let cooling = cooling.into_iter().map(|(_, slot)| slot);
-        if sim::mutated(sim::Mutation::CoolingFirst) {
-            return cooling.chain(ready).collect();
-        }
-        ready.extend(cooling);
-        ready
+        let cooling_first = sim::mutated(sim::Mutation::CoolingFirst);
+        let mut order = (0..len)
+            .map(|offset| {
+                let slot = (start + offset) % len;
+                let until = self.slots[slot].cooling_until.load(Ordering::Acquire);
+                ((until > now).then_some(until), slot)
+            })
+            .collect::<Vec<_>>();
+        order.sort_by_key(|&(cooling, _)| (cooling.is_some() != cooling_first, cooling));
+        order.into_iter().map(|(_, slot)| slot).collect()
     }
 
     #[must_use]
     pub fn cooling_until(&self, slot: usize) -> Option<SystemTime> {
-        let until = self.slots.get(slot)?.cooling_until.load(Ordering::Acquire);
-        (until > now_millis()).then(|| UNIX_EPOCH + Duration::from_millis(until))
+        assert!(slot < self.slots.len(), "a queried slot is in the rotation");
+        let until = self.slots[slot].cooling_until.load(Ordering::Acquire);
+        (until > nanocode_platform::unix_millis())
+            .then(|| UNIX_EPOCH + Duration::from_millis(until))
     }
 
     pub fn issued(&self, slot: usize, credential: &[u8]) {
-        let Some(entry) = self.slots.get(slot) else {
-            return;
-        };
-        entry
+        assert!(
+            slot < self.slots.len(),
+            "an issuing slot is in the rotation"
+        );
+        self.slots[slot]
             .issued
             .store(fingerprint(credential), Ordering::Release);
         self.cursor.store(slot, Ordering::Release);
@@ -217,18 +207,17 @@ impl Rotation {
     }
 
     pub fn cool(&self, slot: usize, retry_after: Option<Duration>) -> bool {
-        let Some(entry) = self.slots.get(slot) else {
-            return false;
-        };
+        let len = self.slots.len();
+        assert!(slot < len, "a cooling slot is in the rotation");
         let wait =
             u64::try_from(retry_after.unwrap_or(self.cooldown).as_millis()).unwrap_or(u64::MAX);
-        let now = now_millis();
-        entry
+        let now = nanocode_platform::unix_millis();
+        self.slots[slot]
             .cooling_until
             .fetch_max(now.saturating_add(wait), Ordering::AcqRel);
-        let next = self.order().into_iter().find(|&other| {
-            other != slot && self.slots[other].cooling_until.load(Ordering::Acquire) <= now
-        });
+        let next = (1..len)
+            .map(|offset| (slot + offset) % len)
+            .find(|&other| self.slots[other].cooling_until.load(Ordering::Acquire) <= now);
         match next {
             Some(_) if sim::mutated(sim::Mutation::CoolKeepsCursor) => true,
             Some(next) => {
@@ -244,12 +233,4 @@ impl Rotation {
 
 fn fingerprint(credential: &[u8]) -> u64 {
     nanocode_digest::xxh64(credential, 0).max(1)
-}
-
-fn now_millis() -> u64 {
-    nanocode_platform::system_time()
-        .duration_since(UNIX_EPOCH)
-        .map_or(0, |elapsed| {
-            u64::try_from(elapsed.as_millis()).unwrap_or(u64::MAX)
-        })
 }

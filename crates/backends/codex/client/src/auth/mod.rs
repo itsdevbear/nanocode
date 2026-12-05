@@ -353,12 +353,16 @@ const CHATGPT_ACCOUNTS: &str = "chatgpt-accounts";
 const UNHINTED_COOLDOWN: std::time::Duration = std::time::Duration::from_secs(60);
 
 #[cfg(not(target_family = "wasm"))]
-pub fn chatgpt_account_file(name: &str) -> std::io::Result<std::path::PathBuf> {
-    if name.is_empty()
-        || !name
+fn chatgpt_account_name(name: &str) -> bool {
+    !name.is_empty()
+        && name
             .bytes()
             .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-' || byte == b'_')
-    {
+}
+
+#[cfg(not(target_family = "wasm"))]
+pub fn chatgpt_account_file(name: &str) -> std::io::Result<std::path::PathBuf> {
+    if !chatgpt_account_name(name) {
         return Err(std::io::Error::new(
             std::io::ErrorKind::InvalidInput,
             "a ChatGPT account name uses only letters, digits, '-' and '_'",
@@ -376,26 +380,26 @@ fn chatgpt_accounts_dir() -> std::io::Result<std::path::PathBuf> {
 }
 
 #[cfg(not(target_family = "wasm"))]
-pub fn chatgpt_account_names() -> std::io::Result<Vec<String>> {
+fn chatgpt_accounts() -> std::io::Result<Vec<(String, std::path::PathBuf)>> {
     let entries = match std::fs::read_dir(chatgpt_accounts_dir()?) {
         Ok(entries) => entries,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
         Err(error) => return Err(error),
     };
-    let mut names = Vec::new();
+    let mut accounts = Vec::new();
     for entry in entries {
         let path = entry?.path();
         if path
             .extension()
             .is_some_and(|extension| extension == "json")
             && let Some(name) = path.file_stem().and_then(|stem| stem.to_str())
-            && chatgpt_account_file(name).is_ok()
+            && chatgpt_account_name(name)
         {
-            names.push(name.to_owned());
+            accounts.push((name.to_owned(), path));
         }
     }
-    names.sort_unstable();
-    Ok(names)
+    accounts.sort_unstable();
+    Ok(accounts)
 }
 
 #[cfg(not(target_family = "wasm"))]
@@ -404,12 +408,12 @@ fn load_chatgpt_home() -> Result<OpenAiAuth, OpenAiAuthError> {
         .map_err(|error| OpenAiAuthError::Unavailable(Arc::from(error.to_string())))?;
     let exists = path.exists();
     let default = load_chatgpt_auth(path);
-    let names = chatgpt_account_names()
+    let accounts = chatgpt_accounts()
         .map_err(|error| OpenAiAuthError::Unavailable(Arc::from(error.to_string())))?;
     let mut members = Vec::new();
     match default {
         Ok(auth) => members.push(auth),
-        Err(error) if names.is_empty() => {
+        Err(error) if accounts.is_empty() => {
             return Err(OpenAiAuthError::LoginRequired(Arc::from(format!(
                 "{error}; sign in with /login codex"
             ))));
@@ -419,9 +423,7 @@ fn load_chatgpt_home() -> Result<OpenAiAuth, OpenAiAuthError> {
         }
         Err(_) => {}
     }
-    for name in names {
-        let path = chatgpt_account_file(&name)
-            .map_err(|error| OpenAiAuthError::Unavailable(Arc::from(error.to_string())))?;
+    for (name, path) in accounts {
         match load_chatgpt_auth(path) {
             Ok(auth) => members.push(auth),
             Err(error) => {

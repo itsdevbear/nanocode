@@ -252,49 +252,22 @@ async fn send_with_auth_recovery(
     credentials: &mut Credentials,
     turn_state: Option<&str>,
 ) -> Result<(ResponsesHttpStream, HttpMetadata), ResponsesError> {
-    let mut auth = service.auth_snapshot().await?;
-    let mut throttled = Vec::new();
-    credentials.insert(auth.shared_bearer());
-    let mut result = service
-        .platform
-        .http()
-        .send(
-            &service.config.api_base_url,
-            &auth,
-            session_id,
-            thread_id,
-            turn_state,
-            request,
-        )
-        .await;
-    while let Err(error) = &result
-        && let Some(retry_after) = error.throttled_for()
-        && !throttled.contains(auth.shared_bearer())
-        && service
-            .config
-            .auth
-            .recover_throttled(&auth, retry_after)
-            .await
-            .map_err(|error| ResponsesError::Authorization {
-                detail: error.to_string(),
-            })?
-    {
-        throttled.push(auth.shared_bearer().clone());
-        auth = service.auth_snapshot().await?;
-        credentials.insert(auth.shared_bearer());
-        result = service
-            .platform
-            .http()
-            .send(
-                &service.config.api_base_url,
-                &auth,
-                session_id,
-                thread_id,
-                turn_state,
-                request,
-            )
-            .await;
-    }
+    let (auth, result) = service
+        .send_rotating(credentials, |auth| async move {
+            service
+                .platform
+                .http()
+                .send(
+                    &service.config.api_base_url,
+                    &auth,
+                    session_id,
+                    thread_id,
+                    turn_state,
+                    request,
+                )
+                .await
+        })
+        .await?;
     match result {
         Err(ResponsesError::HttpRejected { status: 401, .. })
             if auth.mode() == OpenAiAuthMode::ChatGpt =>

@@ -68,16 +68,13 @@ impl OpenAiAuthPool {
 
 impl OpenAiAuthSource for OpenAiAuthPool {
     fn validate(&self) -> Result<(), OpenAiAuthError> {
-        let mut first = None;
-        for member in self.0.members() {
-            match member.0.validate() {
-                Ok(()) => return Ok(()),
-                Err(error) => {
-                    first.get_or_insert(error);
-                }
-            }
-        }
-        first.map_or(Ok(()), Err)
+        let mut results = self.0.members().iter().map(|member| member.0.validate());
+        results.next().unwrap_or(Ok(())).or_else(|error| {
+            results
+                .any(|result| result.is_ok())
+                .then_some(())
+                .ok_or(error)
+        })
     }
 
     fn snapshot(&self) -> OpenAiAuthFuture<'_, Result<OpenAiAuthSnapshot, OpenAiAuthError>> {

@@ -219,18 +219,6 @@ impl ClaudeSubscription {
             ClaudeSubscriptionConfig::default(),
         )
     }
-
-    pub async fn home_account_names() -> Result<Vec<String>, ClaudeSubscriptionError> {
-        let path = HomeHost::home()?.path.clone();
-        let (_, keys) = nanocode_platform::spawn_blocking(move || HomeHost::accounts(&path))
-            .await
-            .map_err(|_| ClaudeSubscriptionError::Host)?
-            .map_err(|_| ClaudeSubscriptionError::Host)?;
-        Ok(keys
-            .into_iter()
-            .filter_map(|key| key.strip_prefix(ACCOUNT_PREFIX).map(str::to_owned))
-            .collect())
-    }
 }
 
 pub struct ClaudeHomeLogin {
@@ -330,14 +318,11 @@ impl ClaudeAuthProvider for HomeAccount {
     ) -> ClaudeAuthFuture<'_, Result<nanocode_http::types::header::HeaderMap, ClaudeAuthUnavailable>>
     {
         Box::pin(async move {
-            match self.0.ready_headers().await {
-                Some(headers) => {
-                    headers.map_err(|error| ClaudeAuthUnavailable::new(error.to_string()))
-                }
-                None => Err(ClaudeAuthUnavailable::new(
-                    ClaudeSubscriptionError::LoginRequired.to_string(),
-                )),
-            }
+            self.0
+                .ready_headers()
+                .await
+                .unwrap_or(Err(ClaudeSubscriptionError::LoginRequired))
+                .map_err(|error| ClaudeAuthUnavailable::new(error.to_string()))
         })
     }
 
@@ -410,17 +395,21 @@ impl HomeFirst {
                 .map_err(|error| ClaudeAuthUnavailable::new(format!("{key}: {error}")))
             })
             .collect::<Result<Vec<_>, _>>()?;
-        let pool = ClaudeAuthPool::new(
-            subscriptions
-                .iter()
-                .map(|subscription| {
-                    Arc::new(HomeAccount(subscription.clone())) as Arc<dyn ClaudeAuthProvider>
-                })
-                .collect(),
-            UNHINTED_COOLDOWN,
-        )
-        .ok()
-        .map(Arc::new);
+        let pool = (!subscriptions.is_empty())
+            .then(|| {
+                ClaudeAuthPool::new(
+                    subscriptions
+                        .iter()
+                        .map(|subscription| {
+                            Arc::new(HomeAccount(subscription.clone()))
+                                as Arc<dyn ClaudeAuthProvider>
+                        })
+                        .collect(),
+                    UNHINTED_COOLDOWN,
+                )
+                .map(Arc::new)
+            })
+            .transpose()?;
         Ok(self.accounts.set(HomeAccounts {
             revision: Some(revision),
             keys,
