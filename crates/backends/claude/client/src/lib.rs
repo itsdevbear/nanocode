@@ -3303,6 +3303,7 @@ impl ClaudeClient {
         hedge: bool,
     ) -> Result<(HttpResponse, Vec<String>), ClaudeError> {
         let mut retried = false;
+        let mut throttled = Vec::new();
 
         let mut credentials = Vec::<String>::new();
         loop {
@@ -3416,10 +3417,15 @@ impl ClaudeClient {
             if response.status() == nanocode_http::types::StatusCode::TOO_MANY_REQUESTS
                 && let (ClientAuth::Provider(provider), Some(headers)) =
                     (&self.auth, provider_headers.as_ref())
+                && let Some(credential) = headers
+                    .get(nanocode_http::types::header::AUTHORIZATION)
+                    .or_else(|| headers.get("x-api-key"))
+                && !throttled.contains(credential)
                 && provider
                     .recover_throttled(headers, response.headers())
                     .await?
             {
+                throttled.push(credential.clone());
                 continue;
             }
             if !response.status().is_success() {

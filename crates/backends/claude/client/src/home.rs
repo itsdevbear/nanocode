@@ -372,39 +372,44 @@ impl HomeFirst {
         }
     }
 
-    async fn accounts(&self) -> Arc<HomeAccounts> {
+    async fn accounts(&self) -> Result<Arc<HomeAccounts>, ClaudeAuthUnavailable> {
         let Some(host) = &self.home else {
-            return self.accounts.get();
+            return Ok(self.accounts.get());
         };
         let current = self.accounts.get();
         let (path, known) = (host.path.clone(), current.revision);
-        let Ok(Ok(scanned)) =
-            nanocode_platform::spawn_blocking(move || HomeHost::accounts_after(&path, known)).await
-        else {
-            return Arc::default();
-        };
+        let scanned =
+            nanocode_platform::spawn_blocking(move || HomeHost::accounts_after(&path, known))
+                .await
+                .map_err(|error| ClaudeAuthUnavailable::new(error.to_string()))?
+                .map_err(|error| {
+                    ClaudeAuthUnavailable::new(format!(
+                        "{} is unreadable: {error}",
+                        host.path.display()
+                    ))
+                })?;
         let Some((revision, keys)) = scanned else {
-            return current;
+            return Ok(current);
         };
         if current.keys == keys {
-            return self.accounts.set(HomeAccounts {
+            return Ok(self.accounts.set(HomeAccounts {
                 revision: Some(revision),
                 keys,
                 subscriptions: current.subscriptions.clone(),
                 pool: current.pool.clone(),
-            });
+            }));
         }
         let subscriptions = keys
             .iter()
-            .filter_map(|key| {
+            .map(|key| {
                 ClaudeSubscription::new(
                     Arc::clone(host) as Arc<dyn ClaudeSubscriptionHost>,
                     key.clone(),
                     ClaudeSubscriptionConfig::default(),
                 )
-                .ok()
+                .map_err(|error| ClaudeAuthUnavailable::new(format!("{key}: {error}")))
             })
-            .collect::<Vec<_>>();
+            .collect::<Result<Vec<_>, _>>()?;
         let pool = ClaudeAuthPool::new(
             subscriptions
                 .iter()
@@ -416,12 +421,12 @@ impl HomeFirst {
         )
         .ok()
         .map(Arc::new);
-        self.accounts.set(HomeAccounts {
+        Ok(self.accounts.set(HomeAccounts {
             revision: Some(revision),
             keys,
             subscriptions,
             pool,
-        })
+        }))
     }
 
     async fn signed_in(accounts: &HomeAccounts) -> bool {
@@ -443,7 +448,7 @@ impl ClaudeAuthProvider for HomeFirst {
     ) -> ClaudeAuthFuture<'_, Result<nanocode_http::types::header::HeaderMap, ClaudeAuthUnavailable>>
     {
         Box::pin(async move {
-            let accounts = self.accounts().await;
+            let accounts = self.accounts().await?;
             if let Some(pool) = &accounts.pool {
                 match pool.headers().await {
                     Ok(headers) => return Ok(headers),

@@ -253,6 +253,7 @@ async fn send_with_auth_recovery(
     turn_state: Option<&str>,
 ) -> Result<(ResponsesHttpStream, HttpMetadata), ResponsesError> {
     let mut auth = service.auth_snapshot().await?;
+    let mut throttled = Vec::new();
     credentials.insert(auth.shared_bearer());
     let mut result = service
         .platform
@@ -268,6 +269,7 @@ async fn send_with_auth_recovery(
         .await;
     while let Err(error) = &result
         && let Some(retry_after) = error.throttled_for()
+        && !throttled.contains(auth.shared_bearer())
         && service
             .config
             .auth
@@ -277,6 +279,7 @@ async fn send_with_auth_recovery(
                 detail: error.to_string(),
             })?
     {
+        throttled.push(auth.shared_bearer().clone());
         auth = service.auth_snapshot().await?;
         credentials.insert(auth.shared_bearer());
         result = service

@@ -1084,6 +1084,7 @@ impl ResponsesService {
         credentials: &mut Credentials,
     ) -> Result<(ResponsesSocket, ConnectionMetadata, OpenAiAuthSnapshot), ResponsesError> {
         let mut auth = self.auth_snapshot().await?;
+        let mut throttled = Vec::new();
         credentials.insert(auth.shared_bearer());
         let mut result = platform::connect_socket(
             &self.platform,
@@ -1096,6 +1097,7 @@ impl ResponsesService {
         .await;
         while let Err(error) = &result
             && let Some(retry_after) = error.throttled_for()
+            && !throttled.contains(auth.shared_bearer())
             && self
                 .config
                 .auth
@@ -1105,6 +1107,7 @@ impl ResponsesService {
                     detail: error.to_string(),
                 })?
         {
+            throttled.push(auth.shared_bearer().clone());
             auth = self.auth_snapshot().await?;
             credentials.insert(auth.shared_bearer());
             result = platform::connect_socket(
