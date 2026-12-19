@@ -519,9 +519,9 @@ impl WorkerEvalServer {
             .to_string_lossy()
             .trim_end_matches(" (deleted)")
             .to_owned();
-        let host = crate::host_subcommand().map_or_else(String::new, |name| format!("{name} "));
+        let callback = crate::eval_callback().unwrap_or("worker-eval");
         let script = format!(
-            "#!/bin/sh\nexec '{}' {host}worker-eval --ipc-dir '{}' \"$@\"\n",
+            "#!/bin/sh\nexec '{}' {callback} --ipc-dir '{}' \"$@\"\n",
             shell_single_quote(&exe_clean),
             shell_single_quote(&ipc_dir.to_string_lossy()),
         );

@@ -37,7 +37,7 @@ pub const COMMANDS: [(&str, &str, &str); 57] = [
     (
         "/climb",
         "[init|run|status|eval ...]",
-        "run nanoclimb here: workers optimize one number in a loop and keep the best result; same arguments as nanocode climb",
+        "run nanoclimb here: workers optimize one number in a loop and keep the best result",
     ),
     ("/resume", "", "resume a saved session"),
     (

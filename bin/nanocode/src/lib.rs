@@ -299,9 +299,9 @@ fn start<const EXEC: bool>(clients: ModelClients) -> ExitCode {
     }
     if std::env::args_os()
         .nth(1)
-        .is_some_and(|first| first == "climb")
+        .is_some_and(|first| first == climb::EVAL_CALLBACK)
     {
-        return climb::main();
+        return climb::eval_callback();
     }
     let entered = std::time::Instant::now();
     let cli = Cli::parse();

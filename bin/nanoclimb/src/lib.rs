@@ -36,17 +36,19 @@ pub use plan::{Direction, HintTier, Plan, SwarmMode, select_hint_tier};
 pub use referee::{RefereeCheckRecord, min_context_tokens_before_referee};
 pub use runner::{IslandState, LegRecord, RunState};
 
-static HOST_SUBCOMMAND: std::sync::OnceLock<&'static str> = std::sync::OnceLock::new();
+static EVAL_CALLBACK: std::sync::OnceLock<&'static str> = std::sync::OnceLock::new();
 
-/// Tells the library that it runs as a subcommand of another program, such as `nanocode climb`.
+/// Tells the library that it runs inside another program, such as nanocode's `/climb`.
 ///
-/// The worker's `nanoclimb-eval` shim then calls `<this executable> <subcommand> worker-eval`, and
-/// the workers run this executable unless `--nc` or `$NANOCLIMB_NC` names another one. Call it
+/// A worker scores a candidate with the `nanoclimb-eval` shim, which starts an executable. After
+/// this call the shim starts `<this executable> <callback> --ipc-dir DIR [candidate]`, and the
+/// host answers that argument with [`dispatch`] on `worker-eval` and the arguments after it. The
+/// workers also run this executable unless `--nc` or `$NANOCLIMB_NC` names another one. Call it
 /// once, before [`dispatch`].
-pub fn embed(subcommand: &'static str) {
-    let _already_set = HOST_SUBCOMMAND.set(subcommand);
+pub fn embed(callback: &'static str) {
+    let _already_set = EVAL_CALLBACK.set(callback);
 }
 
-pub(crate) fn host_subcommand() -> Option<&'static str> {
-    HOST_SUBCOMMAND.get().copied()
+pub(crate) fn eval_callback() -> Option<&'static str> {
+    EVAL_CALLBACK.get().copied()
 }

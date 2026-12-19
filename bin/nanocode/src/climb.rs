@@ -1,10 +1,13 @@
-//! `/climb` and `nanocode climb`: the `nanoclimb` optimization runner.
+//! `/climb`: the `nanoclimb` optimization runner.
 //!
 //! `nanoclimb` runs `nanocode exec` workers in a loop against one number and keeps the best
 //! result. `/climb <arguments>` runs it inside this session: the runner is a thread of this
 //! process, its progress lines fill a transcript cell, and escape asks it to stop, which ends its
-//! workers. `nanocode climb <arguments>` is the same runner as a command line. The workers'
-//! scoring shim calls back into this executable through it.
+//! workers.
+//!
+//! A worker is a process of its own and scores a candidate by starting an executable. That is
+//! this one, with the internal first argument [`EVAL_CALLBACK`]. Nothing else of `nanoclimb` is a
+//! command: there is no `nanocode climb`.
 
 use std::{
     io::{self, Write},
@@ -17,8 +20,9 @@ use nanocode_tui::transcript::NoticeLevel;
 
 use crate::app::{App, AppEvent};
 
-/// The subcommand of this executable that the library's worker shims call back into.
-const SUBCOMMAND: &str = "climb";
+/// The first argument with which a worker's scoring shim starts this executable. It is internal
+/// and `--help` does not list it.
+pub(crate) const EVAL_CALLBACK: &str = "__climb-eval";
 
 /// The transcript cell keeps this much of a run's output.
 const OUTPUT_BYTES: usize = 1024 * 1024;
@@ -29,15 +33,15 @@ const USAGE: &str = "usage: /climb init --keep FILE --eval \"COMMAND\" --min|--m
 /// One run at a time: the library's progress sink and stop request belong to the process.
 static RUNNING: AtomicBool = AtomicBool::new(false);
 
-/// Runs `nanocode climb <arguments>`: `nanoclimb`'s command line, in this process.
-pub(crate) fn main() -> ExitCode {
-    nanoclimb::embed(SUBCOMMAND);
+/// Answers a worker's scoring shim: `<this executable> __climb-eval --ipc-dir DIR [candidate]`.
+pub(crate) fn eval_callback() -> ExitCode {
+    let arguments = std::iter::once("worker-eval".to_owned()).chain(std::env::args().skip(2));
     let mut stdout = io::stdout();
     let mut stderr = io::stderr();
-    match nanoclimb::dispatch(std::env::args().skip(2), &mut stdout, &mut stderr) {
+    match nanoclimb::dispatch(arguments, &mut stdout, &mut stderr) {
         Ok(()) => ExitCode::SUCCESS,
         Err(error) => {
-            eprintln!("nanocode climb: {error}");
+            eprintln!("nanoclimb-eval: {error}");
             ExitCode::FAILURE
         }
     }
@@ -130,7 +134,7 @@ impl Drop for StopOnDrop {
 
 /// The runner thread: `nanoclimb`'s command line with this cell as its terminal.
 fn run(arguments: Vec<String>, output: &std::sync::Arc<CellOutput>) -> Result<(i32, bool), String> {
-    nanoclimb::embed(SUBCOMMAND);
+    nanoclimb::embed(EVAL_CALLBACK);
     nanoclimb::progress::clear_stop();
     let lines = output.clone();
     nanoclimb::progress::set_sink(Some(std::sync::Arc::new(move |line: &str| {
