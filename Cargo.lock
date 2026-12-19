@@ -160,6 +160,7 @@ dependencies = [
 [[package]]
 name = "nanoclimb"
 version = "0.4.0"
+source = "git+https://github.com/itsdevbear/nanoclimb?rev=ace0727446277e119acdfea4e0e60ae3c4ca8c67#ace0727446277e119acdfea4e0e60ae3c4ca8c67"
 dependencies = [
  "serde",
  "serde_json",

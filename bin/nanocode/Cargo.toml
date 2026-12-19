@@ -59,7 +59,8 @@ serde.workspace = true
 nanocode-executor.workspace = true
 nanocode-trace.workspace = true
 nanocode-compression.workspace = true
-nanoclimb = { version = "0.4.0", path = "../nanoclimb" }
+# Until paradigmxyz/nanoclimb#1 lands, the fork commit with nanoclimb::embed and NANOCLIMB_SHARED_HOME.
+nanoclimb = { git = "https://github.com/itsdevbear/nanoclimb", rev = "ace0727446277e119acdfea4e0e60ae3c4ca8c67" }
 
 [target.'cfg(unix)'.dependencies]
 nanocode-psh-embedded.workspace = true

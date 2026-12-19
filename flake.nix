@@ -25,7 +25,10 @@
               pname = "nanocode";
               inherit version;
               src = self;
-              cargoLock.lockFile = ./Cargo.lock;
+              cargoLock = {
+                lockFile = ./Cargo.lock;
+                outputHashes."nanoclimb-0.4.0" = "sha256-3BI1FkPuaHR33lmXOfCOHMTDyeyfu2XUJ7QnK6MOVas=";
+              };
               cargoBuildFlags = [
                 "-p"
                 "nanocode-cli"

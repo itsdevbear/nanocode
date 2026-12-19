@@ -1,4 +1,4 @@
-//! `nanocode climb` and `/climb`: the `nanoclimb` optimization runner, built into this binary.
+//! `nanocode climb` and `/climb`: the `nanoclimb` optimization runner, from the `nanoclimb` crate.
 //!
 //! `nanoclimb` runs `nanocode exec` workers in a loop against one number and keeps the best
 //! result. `nanocode climb <arguments>` runs it in this process. `/climb <arguments>` runs that
