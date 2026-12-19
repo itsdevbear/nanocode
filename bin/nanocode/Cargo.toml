@@ -59,7 +59,9 @@ serde.workspace = true
 nanocode-executor.workspace = true
 nanocode-trace.workspace = true
 nanocode-compression.workspace = true
-nanoclimb = { version = "0.4.0", path = "../nanoclimb" }
+# The climb logic lives in the nanoclimb repo. This is the commit of paradigmxyz/nanoclimb#1,
+# which adds the hooks /climb needs; change it to the upstream commit when that lands.
+nanoclimb = { git = "https://github.com/itsdevbear/nanoclimb", rev = "ec57c3234b547e175ca3b672b49a715bfc2381c1" }
 
 [target.'cfg(unix)'.dependencies]
 nanocode-psh-embedded.workspace = true
