@@ -781,7 +781,11 @@ fn print_plan_summary(
 }
 
 fn maybe_confirm_interactive(auto_yes: bool, err_out: &mut dyn Write) -> Result<()> {
-    if auto_yes || !io::stdin().is_terminal() || !io::stderr().is_terminal() {
+    if auto_yes
+        || crate::progress::captured()
+        || !io::stdin().is_terminal()
+        || !io::stderr().is_terminal()
+    {
         return Ok(());
     }
     write!(

@@ -1,25 +1,33 @@
-//! `nanocode climb` and `/climb`: the `nanoclimb` optimization runner, built into this binary.
+//! `/climb` and `nanocode climb`: the `nanoclimb` optimization runner.
 //!
 //! `nanoclimb` runs `nanocode exec` workers in a loop against one number and keeps the best
-//! result. `nanocode climb <arguments>` runs it in this process. `/climb <arguments>` runs that
-//! same subcommand of this executable in a transcript cell, as `!command` does: the run is a
-//! process of its own, so escape stops it and its workers, and a run that fails cannot take the
-//! session with it.
+//! result. `/climb <arguments>` runs it inside this session: the runner is a thread of this
+//! process, its progress lines fill a transcript cell, and escape asks it to stop, which ends its
+//! workers. `nanocode climb <arguments>` is the same runner as a command line. The workers'
+//! scoring shim calls back into this executable through it.
 
-use std::{io, process::ExitCode, time::Duration};
+use std::{
+    io::{self, Write},
+    process::ExitCode,
+    sync::atomic::{AtomicBool, AtomicUsize, Ordering},
+};
 
+use nanocode_sync::mpsc::UnboundedSender;
 use nanocode_tui::transcript::NoticeLevel;
 
-use crate::app::App;
+use crate::app::{App, AppEvent};
 
 /// The subcommand of this executable that the library's worker shims call back into.
 const SUBCOMMAND: &str = "climb";
 
-/// A climb runs until its budget is spent, which can be days.
-const TIMEOUT: Duration = Duration::from_secs(14 * 24 * 60 * 60);
+/// The transcript cell keeps this much of a run's output.
+const OUTPUT_BYTES: usize = 1024 * 1024;
 
 const USAGE: &str = "usage: /climb init --keep FILE --eval \"COMMAND\" --min|--max GOAL, then \
 /climb run --budget-usd USD; /climb status shows the best result and /climb --help every option";
+
+/// One run at a time: the library's progress sink and stop request belong to the process.
+static RUNNING: AtomicBool = AtomicBool::new(false);
 
 /// Runs `nanocode climb <arguments>`: `nanoclimb`'s command line, in this process.
 pub(crate) fn main() -> ExitCode {
@@ -35,9 +43,108 @@ pub(crate) fn main() -> ExitCode {
     }
 }
 
-/// The shell command that runs `arguments` as a climb of the executable at `exe`.
-fn command_line(exe: &str, arguments: &str) -> String {
-    format!("'{}' {SUBCOMMAND} {arguments}", exe.replace('\'', "'\\''"))
+/// Splits a command's argument text into words as a shell does: spaces separate, single and
+/// double quotes group, and a backslash keeps the next character.
+fn words(text: &str) -> Result<Vec<String>, &'static str> {
+    let mut words = Vec::new();
+    let mut word = String::new();
+    let mut open = false;
+    let mut quote = None;
+    let mut characters = text.chars();
+    while let Some(character) = characters.next() {
+        match (quote, character) {
+            (Some(end), character) if character == end => quote = None,
+            (Some('\''), character) => word.push(character),
+            (None, '\'' | '"') => {
+                quote = Some(character);
+                open = true;
+            }
+            (_, '\\') => match characters.next() {
+                Some(next) => {
+                    word.push(next);
+                    open = true;
+                }
+                None => return Err("the arguments end with a backslash"),
+            },
+            (None, character) if character.is_whitespace() => {
+                if open {
+                    words.push(std::mem::take(&mut word));
+                    open = false;
+                }
+            }
+            (_, character) => {
+                word.push(character);
+                open = true;
+            }
+        }
+    }
+    if quote.is_some() {
+        return Err("the arguments have a quote that is not closed");
+    }
+    if open {
+        words.push(word);
+    }
+    Ok(words)
+}
+
+/// Sends the run's output to its transcript cell, up to [`OUTPUT_BYTES`].
+struct CellOutput {
+    index: usize,
+    tx: UnboundedSender<AppEvent>,
+    sent: AtomicUsize,
+}
+
+impl CellOutput {
+    fn send(&self, bytes: &[u8]) {
+        let sent = self.sent.fetch_add(bytes.len(), Ordering::Relaxed);
+        let room = OUTPUT_BYTES.saturating_sub(sent).min(bytes.len());
+        if room > 0 {
+            drop(self.tx.send(AppEvent::ShellOutput {
+                index: self.index,
+                bytes: bytes[..room].to_vec(),
+            }));
+        }
+    }
+}
+
+impl Write for &CellOutput {
+    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+        self.send(bytes);
+        Ok(bytes.len())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+/// Asks the runner to stop when the task that waits for it is aborted, which is what an
+/// interrupt does to a shell cell.
+struct StopOnDrop;
+
+impl Drop for StopOnDrop {
+    fn drop(&mut self) {
+        nanoclimb::progress::request_stop();
+    }
+}
+
+/// The runner thread: `nanoclimb`'s command line with this cell as its terminal.
+fn run(arguments: Vec<String>, output: &std::sync::Arc<CellOutput>) -> Result<(i32, bool), String> {
+    nanoclimb::embed(SUBCOMMAND);
+    nanoclimb::progress::clear_stop();
+    let lines = output.clone();
+    nanoclimb::progress::set_sink(Some(std::sync::Arc::new(move |line: &str| {
+        lines.send(line.as_bytes());
+        lines.send(b"\n");
+    })));
+    let result = nanoclimb::dispatch(arguments, &mut &**output, &mut &**output);
+    nanoclimb::progress::set_sink(None);
+    RUNNING.store(false, Ordering::Release);
+    let cut = output.sent.load(Ordering::Relaxed) > OUTPUT_BYTES;
+    match result {
+        Ok(()) => Ok((0, cut)),
+        Err(error) => Err(error.to_string()),
+    }
 }
 
 impl App {
@@ -47,33 +154,85 @@ impl App {
             self.notice(NoticeLevel::Info, USAGE);
             return;
         }
-        let exe = match std::env::current_exe() {
-            Ok(exe) => exe,
+        let mut list = match words(arguments) {
+            Ok(list) => list,
             Err(error) => {
-                self.notice(
-                    NoticeLevel::Error,
-                    format!("cannot find this executable to run the climb: {error}"),
-                );
+                self.notice(NoticeLevel::Error, format!("/climb: {error}"));
                 return;
             }
         };
-        self.run_shell_titled(
-            format!("climb {arguments}"),
-            command_line(&exe.to_string_lossy(), arguments),
-            TIMEOUT,
-        );
+        if RUNNING.swap(true, Ordering::AcqRel) {
+            self.notice(
+                NoticeLevel::Warning,
+                "a climb is running in this window; escape stops it",
+            );
+            return;
+        }
+        // The runner works on the session's workspace, not on the directory nanocode started in.
+        if !list
+            .iter()
+            .any(|word| word == "-C" || word == "--cd" || word.starts_with("--cd="))
+        {
+            list.push("--cd".to_owned());
+            list.push(self.host.config.workspace.to_string_lossy().into_owned());
+        }
+        let index = self.open_shell_cell(format!("climb {arguments}"));
+        let output = std::sync::Arc::new(CellOutput {
+            index,
+            tx: self.tx.clone(),
+            sent: AtomicUsize::new(0),
+        });
+        let tx = self.tx.clone();
+        let task = nanocode_platform::spawn_task(async move {
+            let stop = StopOnDrop;
+            let (done_tx, mut done_rx) = nanocode_sync::mpsc::unbounded_channel();
+            let spawned = std::thread::Builder::new()
+                .name("climb".to_owned())
+                .spawn(move || drop(done_tx.send(run(list, &output))));
+            let result = match spawned {
+                Ok(_) => done_rx
+                    .recv()
+                    .await
+                    .unwrap_or_else(|| Err("the climb stopped without a result".to_owned())),
+                Err(error) => {
+                    RUNNING.store(false, Ordering::Release);
+                    Err(format!("cannot start the climb: {error}"))
+                }
+            };
+            std::mem::forget(stop);
+            drop(tx.send(AppEvent::ShellDone { index, result }));
+        });
+        self.track_shell_cell(index, task.abort_handle());
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::command_line;
+    use super::words;
 
     #[test]
-    fn the_command_line_quotes_the_executable_and_keeps_the_arguments() {
+    fn words_split_as_a_shell_does() {
         assert_eq!(
-            command_line("/opt/nano code/it's", "run --budget-usd 5"),
-            "'/opt/nano code/it'\\''s' climb run --budget-usd 5"
+            words(r#"init --keep a.py --eval "python3 eval.py" --min 'make it "fast"'  x\ y"#),
+            Ok(vec![
+                "init",
+                "--keep",
+                "a.py",
+                "--eval",
+                "python3 eval.py",
+                "--min",
+                "make it \"fast\"",
+                "x y",
+            ]
+            .into_iter()
+            .map(str::to_owned)
+            .collect())
         );
+        assert_eq!(
+            words(r#"--unit """#),
+            Ok(vec!["--unit".to_owned(), String::new()])
+        );
+        assert!(words("--eval \"python3").is_err());
+        assert!(words("run \\").is_err());
     }
 }

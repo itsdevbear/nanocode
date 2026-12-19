@@ -452,6 +452,10 @@ fn pump_events(
                 return Ok((StopReason::Completed, telemetry, status.code()));
             }
         }
+        if crate::progress::stopping() {
+            terminate_process_group(child);
+            return Err(Error::Stopped);
+        }
         if started.elapsed() >= deadline {
             terminate_process_group(child);
             return Ok((StopReason::TimedOut, telemetry, None));
@@ -685,7 +689,7 @@ fn log_live_referee_check(
             .unwrap_or_else(std::sync::PoisonError::into_inner)
     });
     let action_tag = if should_reset { " [TRIGGER_RESET]" } else { "" };
-    let mut stderr = std::io::stderr();
+    let mut stderr = crate::progress::stderr();
     drop(writeln!(
         stderr,
         "nanoclimb: leg {:02} (island {:02}) referee @{}K tok ({} steps) -> {} ({}/{}{action_tag}) · {}",

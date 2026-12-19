@@ -478,6 +478,27 @@ impl App {
         });
     }
 
+    /// Opens a transcript cell that fills as a shell command's does, for work that is not a
+    /// shell command. The caller sends `ShellOutput` and `ShellDone` for the returned index, and
+    /// `task` is aborted when the user interrupts.
+    pub(crate) fn open_shell_cell(&mut self, title: String) -> usize {
+        let mut cell = ToolCell::new(self.local_id_pub("shell"), "shell");
+        cell.title = title;
+        cell.output_body = ToolBody::Text;
+        let index = self.transcript.push(CellKind::Tool(cell));
+        self.transcript.scroll_to_bottom();
+        index
+    }
+
+    pub(crate) fn track_shell_cell(&mut self, index: usize, task: nanocode_executor::AbortHandle) {
+        self.shells.push(Shell {
+            index,
+            started: std::time::Instant::now(),
+            pending: Vec::new(),
+            task,
+        });
+    }
+
     pub(crate) const fn shells_running(&self) -> bool {
         !self.shells.is_empty()
     }

@@ -21,6 +21,8 @@ pub enum Error {
         phase: &'static str,
         detail: String,
     },
+    /// The host asked the run to stop with [`crate::progress::request_stop`].
+    Stopped,
 }
 
 pub type Result<T> = std::result::Result<T, Error>;
@@ -63,6 +65,7 @@ impl fmt::Display for Error {
             Self::AgentFailed { phase, detail } => {
                 write!(formatter, "{phase} agent failed: {detail}")
             }
+            Self::Stopped => formatter.write_str("stopped"),
         }
     }
 }
@@ -75,7 +78,8 @@ impl std::error::Error for Error {
             Self::Usage(_)
             | Self::PlanInvalid(_)
             | Self::EvalFailed { .. }
-            | Self::AgentFailed { .. } => None,
+            | Self::AgentFailed { .. }
+            | Self::Stopped => None,
         }
     }
 }

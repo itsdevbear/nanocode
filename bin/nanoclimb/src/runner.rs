@@ -413,6 +413,9 @@ fn run_worker_slot(
 ) -> Result<()> {
     let mut consecutive_failures = 0_u32;
     loop {
+        if crate::progress::stopping() {
+            return Err(Error::Stopped);
+        }
         let Some(assignment) = acquire_next_leg(
             slot_idx,
             opts,
@@ -452,7 +455,7 @@ fn run_worker_slot(
                     let _lguard = log_lock
                         .lock()
                         .unwrap_or_else(std::sync::PoisonError::into_inner);
-                    let mut stderr = std::io::stderr();
+                    let mut stderr = crate::progress::stderr();
                     drop(writeln!(
                         stderr,
                         "nanoclimb: warning: worker slot {:02} leg {:02} failed before making progress ({err}); retrying after {delay_ms}ms [{consecutive_failures}/{MAX_SLOT_RETRY_STREAK}]",
@@ -734,7 +737,7 @@ fn verify_and_promote_inflight_candidates(
             let _lguard = log_lock
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-            let mut stderr = std::io::stderr();
+            let mut stderr = crate::progress::stderr();
             let unit = unit_pad(&plan.unit);
             drop(writeln!(
                 stderr,
@@ -1024,7 +1027,7 @@ fn log_leg_start(
     } else {
         String::new()
     };
-    let mut stderr = std::io::stderr();
+    let mut stderr = crate::progress::stderr();
     drop(writeln!(
         stderr,
         "nanoclimb: leg {:02} (island {:02}) start · seed = {}{unit} · {hint_label}{ref_note} · cap = {}",
@@ -1242,7 +1245,7 @@ fn log_leg_done(plan: &Plan, record: &LegRecord, incumbent_now: f64) {
             format_score(incumbent_now)
         ),
     };
-    let mut stderr = std::io::stderr();
+    let mut stderr = crate::progress::stderr();
     drop(writeln!(
         stderr,
         "nanoclimb: leg {:02} (island {:02}) done ({}, {}, {} ref check(s)) · {} · wiped",
@@ -1555,7 +1558,7 @@ fn log_leg_resume(
     let _guard = log_lock
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
-    let mut stderr = std::io::stderr();
+    let mut stderr = crate::progress::stderr();
     drop(writeln!(
         stderr,
         "nanoclimb: leg {:02} (island {:02}) turn {} ended early ({} steps, {}/{}) -> resuming session",
