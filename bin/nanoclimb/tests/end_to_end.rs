@@ -20,6 +20,134 @@ use serde_json::Value;
 
 static TEST_DIR_SEQ: AtomicU64 = AtomicU64::new(1);
 
+/// The first argument that makes this test program act as the `nanoclimb` command line.
+const CLI: &str = "__cli";
+
+const TESTS: &[(&str, fn())] = &[
+    (
+        "target_policy_multi_tier_hints_and_mechanical_stall_headroom",
+        target_policy_multi_tier_hints_and_mechanical_stall_headroom,
+    ),
+    (
+        "path_validation_and_score_parsing",
+        path_validation_and_score_parsing,
+    ),
+    (
+        "live_cost_context_tokens_and_content_blocks_extraction",
+        live_cost_context_tokens_and_content_blocks_extraction,
+    ),
+    (
+        "isolated_home_strips_oauth_refresh_token_and_creates_readonly_copy",
+        isolated_home_strips_oauth_refresh_token_and_creates_readonly_copy,
+    ),
+    (
+        "end_to_end_nanoclimb_eval_path_checkpoint_sandbox_lockdown_and_token_stall_headroom",
+        end_to_end_nanoclimb_eval_path_checkpoint_sandbox_lockdown_and_token_stall_headroom,
+    ),
+    (
+        "wall_clock_referee_resets_quiet_sleeping_worker_without_token_growth",
+        wall_clock_referee_resets_quiet_sleeping_worker_without_token_growth,
+    ),
+    (
+        "greedy_vs_isolated_modes_multi_tier_portfolio_and_live_budget_reload",
+        greedy_vs_isolated_modes_multi_tier_portfolio_and_live_budget_reload,
+    ),
+    (
+        "live_inflight_seed_promotion_shares_nanoclimb_eval_record_before_leg_ends",
+        live_inflight_seed_promotion_shares_nanoclimb_eval_record_before_leg_ends,
+    ),
+    (
+        "parallel_direct_tools_telemetry_and_cli_validation_guards",
+        parallel_direct_tools_telemetry_and_cli_validation_guards,
+    ),
+    (
+        "executable_eval_script_subdir_writes_parallel_nanoclimb_eval_and_repeated_wall_referee",
+        executable_eval_script_subdir_writes_parallel_nanoclimb_eval_and_repeated_wall_referee,
+    ),
+    (
+        "wave2_greedy_tier_bijection_under_out_of_order_completion_and_clean_reinit",
+        wave2_greedy_tier_bijection_under_out_of_order_completion_and_clean_reinit,
+    ),
+    (
+        "context_compaction_resumes_referee_heavy_stderr_never_deadlocks_and_midrun_budget_waits",
+        context_compaction_resumes_referee_heavy_stderr_never_deadlocks_and_midrun_budget_waits,
+    ),
+    (
+        "worker_leg_root_hides_eval_spec_checkpoints_and_supports_ipc_overrides",
+        worker_leg_root_hides_eval_spec_checkpoints_and_supports_ipc_overrides,
+    ),
+    (
+        "v4_high_width_swarm_concurrency_live_pool_cap_bar80_and_no_false_island_credit",
+        v4_high_width_swarm_concurrency_live_pool_cap_bar80_and_no_false_island_credit,
+    ),
+    (
+        "no_codesign_default_and_referee_gated_resume_across_premature_worker_halts",
+        no_codesign_default_and_referee_gated_resume_across_premature_worker_halts,
+    ),
+];
+
+/// This program has two uses, because the crate has no binary of its own. With [`CLI`] first it is
+/// the `nanoclimb` command line, which the tests and the workers' `nanoclimb-eval` shim start. With
+/// anything else it runs the tests, each on its own thread, and takes a name filter as `cargo
+/// test` does.
+fn main() -> std::process::ExitCode {
+    let mut arguments = std::env::args().skip(1).peekable();
+    if arguments.peek().is_some_and(|first| first == CLI) {
+        nanoclimb::embed("__cli worker-eval");
+        let mut stdout = std::io::stdout();
+        let mut stderr = std::io::stderr();
+        return match dispatch(arguments.skip(1), &mut stdout, &mut stderr) {
+            Ok(()) => std::process::ExitCode::SUCCESS,
+            Err(error) => {
+                eprintln!("nanoclimb: {error}");
+                std::process::ExitCode::FAILURE
+            }
+        };
+    }
+    let filters: Vec<String> = arguments.filter(|word| !word.starts_with('-')).collect();
+    let chosen: Vec<&(&str, fn())> = TESTS
+        .iter()
+        .filter(|(name, _)| {
+            filters.is_empty() || filters.iter().any(|filter| name.contains(filter.as_str()))
+        })
+        .collect();
+    println!("\nrunning {} tests", chosen.len());
+    let handles: Vec<_> = chosen
+        .iter()
+        .map(|(name, test)| (*name, std::thread::spawn(*test)))
+        .collect();
+    let mut failed = 0_usize;
+    for (name, handle) in handles {
+        if handle.join().is_ok() {
+            println!("test {name} ... ok");
+        } else {
+            println!("test {name} ... FAILED");
+            failed += 1;
+        }
+    }
+    println!(
+        "\ntest result: {}. {} passed; {failed} failed",
+        if failed == 0 { "ok" } else { "FAILED" },
+        chosen.len() - failed
+    );
+    if failed == 0 {
+        std::process::ExitCode::SUCCESS
+    } else {
+        std::process::ExitCode::FAILURE
+    }
+}
+
+/// This test program, which is the `nanoclimb` command line when [`CLI`] is its first argument.
+fn cli_exe() -> PathBuf {
+    std::env::current_exe().expect("the test program's path")
+}
+
+fn cli(exe: &Path) -> Command {
+    let mut command = Command::new(exe);
+    command.arg(CLI);
+    command
+}
+
 fn make_temp_dir(label: &str) -> PathBuf {
     let seq = TEST_DIR_SEQ.fetch_add(1, Ordering::Relaxed);
     let dir = std::env::temp_dir().join(format!(
@@ -31,7 +159,6 @@ fn make_temp_dir(label: &str) -> PathBuf {
     dir
 }
 
-#[test]
 fn target_policy_multi_tier_hints_and_mechanical_stall_headroom() {
     let plan = Plan {
         goal: "Minimize VLIW kernel cycles".to_owned(),
@@ -85,7 +212,6 @@ fn target_policy_multi_tier_hints_and_mechanical_stall_headroom() {
     assert!(SwarmMode::parse("islands").is_err());
 }
 
-#[test]
 fn path_validation_and_score_parsing() {
     assert!(validate_keep_path("src/strategy.rs").is_ok());
     assert!(validate_keep_path("../outside.py").is_err());
@@ -112,7 +238,6 @@ fn path_validation_and_score_parsing() {
     assert_eq!(parse_score("no score here\n"), None);
 }
 
-#[test]
 fn live_cost_context_tokens_and_content_blocks_extraction() {
     let mut telemetry = TurnTelemetry::new();
     telemetry.observe_json_line(
@@ -289,7 +414,6 @@ fn live_cost_context_tokens_and_content_blocks_extraction() {
     assert!(staircase_prompt.contains("eval#22@39.0m:"));
 }
 
-#[test]
 fn isolated_home_strips_oauth_refresh_token_and_creates_readonly_copy() {
     let root = make_temp_dir("oauth-strip");
     let fake_host_claude = root.join("host_claude");
@@ -350,8 +474,8 @@ sys.exit(1)
     }
 
     let started = std::time::Instant::now();
-    let bin = env!("CARGO_BIN_EXE_nanoclimb");
-    let run_out = Command::new(bin)
+    let bin = cli_exe();
+    let run_out = cli(&bin)
         .env("CLAUDE_CONFIG_DIR", &fake_host_claude)
         .args([
             "--cd",
@@ -393,20 +517,19 @@ sys.exit(1)
     drop(remove_tree_force(&root));
 }
 
-#[test]
 fn end_to_end_nanoclimb_eval_path_checkpoint_sandbox_lockdown_and_token_stall_headroom() {
     let root = make_temp_dir("e2e-referee");
     let repo = stage_sample_repo(&root);
     let mock_nc = root.join("mock_nanocode.py");
     write_mock_nanocode(&mock_nc);
 
-    let bin = env!("CARGO_BIN_EXE_nanoclimb");
+    let bin = cli_exe();
     // Deterministic init + 3 legs:
     // - Leg 1 (unhinted): evaluates `/tmp/out_of_tree_200.py` via `nanoclimb-eval <path>` without writing
     //   `work/solver.py`, gets killed by +5% referee (score=84 >= 82), and `200.0` is preserved!
     // - Leg 2 (stalls=0, tier=medium -> target=120, min_ctx=0): killed by referee at 60K -> stalls=1!
     // - Leg 3 (stalls=1, tier=tight -> target=180, min_ctx=100K): referee holds off at 60K < 100K -> lands 80!
-    let run_out = Command::new(bin)
+    let run_out = cli(&bin)
         .args([
             "--cd",
             repo.to_str().expect("utf8 path"),
@@ -466,7 +589,6 @@ fn end_to_end_nanoclimb_eval_path_checkpoint_sandbox_lockdown_and_token_stall_he
     drop(remove_tree_force(&root));
 }
 
-#[test]
 fn wall_clock_referee_resets_quiet_sleeping_worker_without_token_growth() {
     let root = make_temp_dir("wall-clock-referee");
     let repo = stage_sample_repo(&root);
@@ -506,8 +628,8 @@ time.sleep(20.0)
     }
 
     let started = std::time::Instant::now();
-    let bin = env!("CARGO_BIN_EXE_nanoclimb");
-    let out = Command::new(bin)
+    let bin = cli_exe();
+    let out = cli(&bin)
         .args([
             "--cd",
             repo.to_str().unwrap(),
@@ -542,12 +664,11 @@ time.sleep(20.0)
     drop(remove_tree_force(&root));
 }
 
-#[test]
 fn greedy_vs_isolated_modes_multi_tier_portfolio_and_live_budget_reload() {
     let root = make_temp_dir("e2e-swarm-modes");
     let mock_nc = root.join("mock_nanocode.py");
     write_mock_nanocode(&mock_nc);
-    let bin = env!("CARGO_BIN_EXE_nanoclimb");
+    let bin = cli_exe();
 
     let seed1 = root.join("seed1");
     let seed2 = root.join("seed2");
@@ -566,7 +687,7 @@ fn greedy_vs_isolated_modes_multi_tier_portfolio_and_live_budget_reload() {
 
     // 1. Isolated mode: Slot 0 (`STALL_IGNORE_PEER` at 300) stays completely independent at 300!
     let repo_iso = stage_sample_repo(&root.join("isolated"));
-    let out_iso = Command::new(bin)
+    let out_iso = cli(&bin)
         .args([
             "--cd",
             repo_iso.to_str().unwrap(),
@@ -608,7 +729,7 @@ fn greedy_vs_isolated_modes_multi_tier_portfolio_and_live_budget_reload() {
     );
 
     // 1b. Conflicting `--direct-tools` + `--code-mode` is rejected cleanly:
-    let conflict = Command::new(bin)
+    let conflict = cli(&bin)
         .args([
             "run",
             "--cd",
@@ -622,7 +743,7 @@ fn greedy_vs_isolated_modes_multi_tier_portfolio_and_live_budget_reload() {
 
     // 2. Default Greedy mode (direct tools on by default) + multi-tier hints across 3 workers + wave-scaled stalls:
     let repo_greedy = stage_sample_repo(&root.join("greedy"));
-    let out_greedy = Command::new(bin)
+    let out_greedy = cli(&bin)
         .args([
             "--cd",
             repo_greedy.to_str().unwrap(),
@@ -671,7 +792,7 @@ fn greedy_vs_isolated_modes_multi_tier_portfolio_and_live_budget_reload() {
     // 3. Wave-scaled stalls in Greedy mode: 3 stalled Wave-1 legs (`pool_consecutive_stalls = 3`)
     //    equal `3 / 3 = 1` stalled wave (not 3!), so Leg 4 gets `consecutive_stalls_at_start == 1`.
     let repo_wave = stage_sample_repo(&root.join("greedy-wave"));
-    let out_wave = Command::new(bin)
+    let out_wave = cli(&bin)
         .args([
             "--cd",
             repo_wave.to_str().unwrap(),
@@ -698,7 +819,7 @@ fn greedy_vs_isolated_modes_multi_tier_portfolio_and_live_budget_reload() {
         .output()
         .expect("run wave-1 greedy stall test");
     assert!(out_wave.status.success());
-    let out_wave2 = Command::new(bin)
+    let out_wave2 = cli(&bin)
         .args([
             "run",
             "--cd",
@@ -725,7 +846,6 @@ fn greedy_vs_isolated_modes_multi_tier_portfolio_and_live_budget_reload() {
     drop(remove_tree_force(&root));
 }
 
-#[test]
 fn live_inflight_seed_promotion_shares_nanoclimb_eval_record_before_leg_ends() {
     let ts = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -800,8 +920,8 @@ emit(3, "run.completed", {{"status": "completed", "usage": {{"input_tokens": 500
         fs::set_permissions(&mock_nc, fs::Permissions::from_mode(0o755)).unwrap();
     }
 
-    let bin = env!("CARGO_BIN_EXE_nanoclimb");
-    let out = Command::new(bin)
+    let bin = cli_exe();
+    let out = cli(&bin)
         .args([
             "--cd",
             repo.to_str().unwrap(),
@@ -899,7 +1019,6 @@ fn write_mock_nanocode(path: &Path) {
     }
 }
 
-#[test]
 fn parallel_direct_tools_telemetry_and_cli_validation_guards() {
     // 1. Parallel top-level `--direct-tools` calls in one model turn must take parallel wall-clock
     //    span (`max(started_after_ns + duration_ns)`), NOT sum `4 * 300s = 1200s`.
@@ -1058,7 +1177,6 @@ fn parallel_direct_tools_telemetry_and_cli_validation_guards() {
     drop(remove_tree_force(&root));
 }
 
-#[test]
 fn executable_eval_script_subdir_writes_parallel_nanoclimb_eval_and_repeated_wall_referee() {
     let root = make_temp_dir("exec-eval-and-wall");
     let repo = stage_sample_repo(&root);
@@ -1137,8 +1255,8 @@ time.sleep(25.0)
     }
 
     let started = std::time::Instant::now();
-    let bin = env!("CARGO_BIN_EXE_nanoclimb");
-    let out = Command::new(bin)
+    let bin = cli_exe();
+    let out = cli(&bin)
         .env("NANOCODE_CLAUDE_ORCHESTRATION", "direct")
         .args([
             "--cd",
@@ -1206,7 +1324,6 @@ time.sleep(25.0)
     drop(remove_tree_force(&root));
 }
 
-#[test]
 fn wave2_greedy_tier_bijection_under_out_of_order_completion_and_clean_reinit() {
     let root = make_temp_dir("wave2-and-reinit");
     let repo = stage_sample_repo(&root);
@@ -1276,8 +1393,8 @@ emit(2, "run.completed", {"status": "completed", "cost_usd": 0.20})
         fs::set_permissions(&mock_nc, fs::Permissions::from_mode(0o755)).unwrap();
     }
 
-    let bin = env!("CARGO_BIN_EXE_nanoclimb");
-    let out1 = Command::new(bin)
+    let bin = cli_exe();
+    let out1 = cli(&bin)
         .args([
             "--cd",
             repo.to_str().unwrap(),
@@ -1319,7 +1436,7 @@ emit(2, "run.completed", {"status": "completed", "cost_usd": 0.20})
         "def answer():\n    return 42\n\ndef cycles():\n    return 1000\n",
     )
     .unwrap();
-    let out_reinit = Command::new(bin)
+    let out_reinit = cli(&bin)
         .args([
             "--cd",
             repo.to_str().unwrap(),
@@ -1363,7 +1480,6 @@ emit(2, "run.completed", {"status": "completed", "cost_usd": 0.20})
     drop(remove_tree_force(&root));
 }
 
-#[test]
 fn context_compaction_resumes_referee_heavy_stderr_never_deadlocks_and_midrun_budget_waits() {
     // 1. Context compaction (120K -> 20K -> 75K on a 1M window, interval=50K) must NOT silence
     //    token-driven referee checks, and >600 stderr chunks (~2.5MB) must NOT deadlock!
@@ -1428,8 +1544,8 @@ time.sleep(5.0)
         fs::set_permissions(&mock_nc, fs::Permissions::from_mode(0o755)).unwrap();
     }
 
-    let bin = env!("CARGO_BIN_EXE_nanoclimb");
-    let out = Command::new(bin)
+    let bin = cli_exe();
+    let out = cli(&bin)
         .args([
             "--cd",
             repo.to_str().unwrap(),
@@ -1504,7 +1620,7 @@ emit(3, "run.completed", {"status": "completed", "cost_usd": 15.0})
         fs::set_permissions(&mock_bud, fs::Permissions::from_mode(0o755)).unwrap();
     }
 
-    let out_bud = Command::new(bin)
+    let out_bud = cli(&bin)
         .args([
             "--cd",
             repo_bud.to_str().unwrap(),
@@ -1543,7 +1659,6 @@ emit(3, "run.completed", {"status": "completed", "cost_usd": 15.0})
     drop(remove_tree_force(&root));
 }
 
-#[test]
 fn worker_leg_root_hides_eval_spec_checkpoints_and_supports_ipc_overrides() {
     let root = make_temp_dir("host-eval-isolation");
     let repo = stage_sample_repo(&root);
@@ -1606,8 +1721,8 @@ print(json.dumps({"protocol_version":1,"request_id":"rs","seq":3,"type":"run.com
         fs::set_permissions(&mock_nc, fs::Permissions::from_mode(0o755)).unwrap();
     }
 
-    let bin = env!("CARGO_BIN_EXE_nanoclimb");
-    let out = Command::new(bin)
+    let bin = cli_exe();
+    let out = cli(&bin)
         .args([
             "--cd",
             repo.to_str().unwrap(),
@@ -1645,7 +1760,6 @@ print(json.dumps({"protocol_version":1,"request_id":"rs","seq":3,"type":"run.com
     drop(remove_tree_force(&root));
 }
 
-#[test]
 fn v4_high_width_swarm_concurrency_live_pool_cap_bar80_and_no_false_island_credit() {
     // 0. `--version` prints `nanoclimb 0.4.0`.
     let mut v_out = Vec::new();
@@ -1751,8 +1865,8 @@ else:
     fs::write(repo_wide.join(".nc_drain"), "1").unwrap();
     fs::write(repo_wide.join("nohup.out"), "old log").unwrap();
 
-    let bin = env!("CARGO_BIN_EXE_nanoclimb");
-    let out_wide = Command::new(bin)
+    let bin = cli_exe();
+    let out_wide = cli(&bin)
         .args([
             "--cd",
             repo_wide.to_str().unwrap(),
@@ -1867,7 +1981,7 @@ time.sleep(5.0)
         fs::set_permissions(&mock_ref, fs::Permissions::from_mode(0o755)).unwrap();
     }
 
-    let out_ref = Command::new(bin)
+    let out_ref = cli(&bin)
         .args([
             "--cd",
             repo_ref.to_str().unwrap(),
@@ -1932,7 +2046,7 @@ emit(20, "run.completed", {"status": "completed", "cost_usd": 36.0})
         fs::set_permissions(&mock_cap, fs::Permissions::from_mode(0o755)).unwrap();
     }
 
-    let out_cap = Command::new(bin)
+    let out_cap = cli(&bin)
         .args([
             "--cd",
             repo_cap.to_str().unwrap(),
@@ -1966,14 +2080,13 @@ emit(20, "run.completed", {"status": "completed", "cost_usd": 36.0})
     drop(remove_tree_force(&root));
 }
 
-#[test]
 fn no_codesign_default_and_referee_gated_resume_across_premature_worker_halts() {
     let root = make_temp_dir("resume-and-codesign");
-    let bin = env!("CARGO_BIN_EXE_nanoclimb");
+    let bin = cli_exe();
 
     // 1. Conflicting `--no-codesign` + `--codesign` must fail CLI validation cleanly:
     let repo_opt = stage_sample_repo(&root.join("codesign-opt"));
-    let conflict = Command::new(bin)
+    let conflict = cli(&bin)
         .args([
             "init",
             "--cd",
@@ -2011,7 +2124,7 @@ print(json.dumps({"protocol_version":1,"request_id":"rcs","seq":2,"type":"run.co
         use std::os::unix::fs::PermissionsExt as _;
         fs::set_permissions(&mock_codesign, fs::Permissions::from_mode(0o755)).unwrap();
     }
-    let out_cs = Command::new(bin)
+    let out_cs = cli(&bin)
         .args([
             "--cd",
             repo_opt.to_str().unwrap(),
@@ -2155,7 +2268,7 @@ emit(seq + 1, "run.completed", {"status":"completed","cost_usd":5.0})
         fs::set_permissions(&mock_res, fs::Permissions::from_mode(0o755)).unwrap();
     }
 
-    let out_res = Command::new(bin)
+    let out_res = cli(&bin)
         .args([
             "--cd",
             repo_res.to_str().unwrap(),

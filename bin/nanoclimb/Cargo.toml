@@ -8,15 +8,17 @@ license = "MIT OR Apache-2.0"
 repository = "https://github.com/paradigmxyz/nanoclimb"
 description = "Automated clean-reset, qualitative plateau-referee, and parallel swarm optimization runner for nanocode"
 
-[[bin]]
-name = "nanoclimb"
-path = "src/main.rs"
-bench = false
-
 [lib]
 name = "nanoclimb"
 path = "src/lib.rs"
 bench = false
+
+# The tests need an executable that is NanoClimb's command line: the workers' scoring shim starts
+# one. The crate has no binary, so the test program is that executable too (see its `main`).
+[[test]]
+name = "end_to_end"
+path = "tests/end_to_end.rs"
+harness = false
 
 [target.'cfg(not(target_family = "wasm"))'.dependencies]
 serde.workspace = true

@@ -4,6 +4,8 @@ Automated clean-reset, qualitative Two-Gate plateau-referee, and asynchronous pa
 
 NanoClimb turns any repository with an objective numeric evaluator into an autonomous single-agent or multi-worker optimization loop (`nanoclimb init` + `nanoclimb run`), driving `nanocode exec --json --no-codesign --no-subagents` while enforcing clean-artifact amnesia across leg resets, referee-gated `--resume` continuation on premature turn exits, host-isolated ground-truth evaluation, tiered numeric stretch targets, and qualitative plateau resets.
 
+> **In the nanocode workspace this crate is a library.** nanocode's `/climb` runs it inside a session, and no `nanoclimb` binary is built. Where this document writes `nanoclimb <arguments>`, type `/climb <arguments>` in nanocode.
+
 ---
 
 ## Motivation & Empirical Summary

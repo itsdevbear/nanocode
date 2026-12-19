@@ -3,7 +3,6 @@ use std::{
     fs,
     io::{self, BufRead as _, IsTerminal as _, Write},
     path::{Path, PathBuf},
-    process::ExitCode,
 };
 
 use serde_json::json;
@@ -276,19 +275,6 @@ impl ParsedArgs {
             args.push("--no-codesign".to_owned());
         }
         Ok(args)
-    }
-}
-
-pub fn main_entry() -> ExitCode {
-    let args = std::env::args().skip(1);
-    let mut stdout = io::stdout();
-    let mut stderr = io::stderr();
-    match dispatch(args, &mut stdout, &mut stderr) {
-        Ok(()) => ExitCode::SUCCESS,
-        Err(err) => {
-            drop(writeln!(stderr, "nanoclimb: {err}"));
-            ExitCode::FAILURE
-        }
     }
 }
 
